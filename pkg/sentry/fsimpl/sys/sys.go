@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -67,6 +68,8 @@ type InternalData struct {
 	// RDMA device topology (/sys/devices/pci..., /sys/class/infiniband*,
 	// /sys/class/net, /sys/class/pci_bus, /sys/bus/pci/devices) is constructed.
 	RDMASysfs *rdma.Snapshot
+	// NvidiaFSVolumes contains the storage topology of eligible bind mounts.
+	NvidiaFSVolumes []nvconf.NvidiaFSVolume
 	// TestSysfsPathPrefix is a prefix for the sysfs paths. It is useful for
 	// unit testing.
 	TestSysfsPathPrefix string
@@ -140,6 +143,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		"node": fs.buildNUMATopology(ctx, creds, k.ApplicationCores()),
 	}
 
+	var block, devBlock map[string]kernfs.Inode
 	busSub := make(map[string]kernfs.Inode)     // /sys/bus
 	pciDevices := make(map[string]kernfs.Inode) // /sys/bus/pci/devices
 	pciDrivers := make(map[string]kernfs.Inode) // /sys/bus/pci/drivers
@@ -188,11 +192,12 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			}
 			kernelSub["iommu_groups"] = fs.newDir(ctx, creds, defaultSysDirMode, iommuGroups)
 		}
-		if idata.RDMASysfs != nil {
-			rdmaDirs, err := fs.newRDMASysfs(ctx, creds, idata.RDMASysfs)
+		if idata.RDMASysfs != nil || len(idata.NvidiaFSVolumes) > 0 {
+			rdmaDirs, err := fs.newRDMASysfs(ctx, creds, idata.RDMASysfs, idata.NvidiaFSVolumes)
 			if err != nil {
 				return nil, nil, err
 			}
+			block, devBlock = rdmaDirs.block, rdmaDirs.devBlock
 			for name, sub := range rdmaDirs.devices {
 				// The TPU-proxy devices and the RDMA ConnectX devices come from
 				// two different accelerator stacks and aren't exposed to the
@@ -229,11 +234,11 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
 	root := fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-		"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
+		"block": fs.newDir(ctx, creds, defaultSysDirMode, block),
 		"bus":   fs.newDir(ctx, creds, defaultSysDirMode, busSub),
 		"class": fs.newDir(ctx, creds, defaultSysDirMode, classSub),
 		"dev": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-			"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
+			"block": fs.newDir(ctx, creds, defaultSysDirMode, devBlock),
 			"char":  fs.newDir(ctx, creds, defaultSysDirMode, nil),
 		}),
 		"devices":  fs.newDir(ctx, creds, defaultSysDirMode, devicesSub),

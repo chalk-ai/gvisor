@@ -1,0 +1,17 @@
+{
+  "properties": {
+    "allow_compat_mode": false,
+    "use_pci_p2pdma": false,
+    "rdma_dynamic_routing": false
+  },
+  "fs": {
+    "generic": { "posix_unaligned_writes": false },
+    "lustre": { "use_pci_p2pdma": false, "posix_gds_min_kb": 0 },
+    "nfs": { "use_pci_p2pdma": false }
+  },
+  "block": {
+    "nvme": { "use_pci_p2pdma": false },
+    "nvmeof": { "use_pci_p2pdma": false },
+    "raid": { "use_pci_p2pdma": false }
+  }
+}

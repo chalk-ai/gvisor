@@ -114,6 +114,7 @@ func TestOptionsConfigKey(t *testing.T) {
 		"HostFS":                func(opt *Options) { opt.HostFS = (opt.HostFS + 1) % (HostFSReadWrite + 1) },
 		"ProfileEnable":         func(opt *Options) { opt.ProfileEnable = !opt.ProfileEnable },
 		"NVProxy":               func(opt *Options) { opt.NVProxy = !opt.NVProxy },
+		"NvidiaFS":              func(opt *Options) { opt.NvidiaFS = !opt.NvidiaFS },
 		"NVProxyCaps":           func(opt *Options) { opt.NVProxyCaps = ^opt.NVProxyCaps },
 		"TPUProxy":              func(opt *Options) { opt.TPUProxy = !opt.TPUProxy },
 		"RDMAProxy":             func(opt *Options) { opt.RDMAProxy = !opt.RDMAProxy },
@@ -284,6 +285,21 @@ func TestMknodat(t *testing.T) {
 		} {
 			if allowed := filterAllows(t, compiled, unix.SYS_MKNODAT, tc.args); allowed != tc.allowed {
 				t.Errorf("HostFS=%v %s: allowed=%t, want %t", hostFS, tc.name, allowed, tc.allowed)
+			}
+		}
+	}
+}
+
+func TestNvidiaFSIoctlFilter(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		opt := Options{Platform: (&systrap.Systrap{}).SeccompInfo(), NVProxy: true, NVProxyCaps: nvconf.CapCompute, NvidiaFS: enabled}
+		program := compileFilter(t, opt)
+		for nr := uint64(1); nr <= 8; nr++ {
+			// nvidia-fs uses _IOW('t', nr, int) for all eight operations.
+			cmd := 0x40047400 | nr
+			want := enabled && nr >= 2 && nr <= 4
+			if got := filterAllows(t, program, unix.SYS_IOCTL, [6]uint64{10, cmd, 0x1234}); got != want {
+				t.Errorf("nvidiaFS=%t ioctl=%#x allowed=%t, want %t", enabled, cmd, got, want)
 			}
 		}
 	}

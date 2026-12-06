@@ -1871,6 +1871,7 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 	if err != nil {
 		return linux.Statfs{}, err
 	}
+	nvidiaFSDevice := d.inode.nvidiaFSBlockDevice()
 	// If d is synthetic, invoke statfs on the first ancestor of d that isn't.
 	for d.inode.isSynthetic() {
 		d = d.parent.Load()
@@ -1886,6 +1887,9 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 	// tests. Testing is important, so instead of defining
 	// something completely random, use a standard value.
 	statfs.Type = linux.V9FS_MAGIC
+	if nvidiaFSDevice != nil {
+		statfs.Type = unix.EXT4_SUPER_MAGIC
+	}
 	return statfs, nil
 }
 

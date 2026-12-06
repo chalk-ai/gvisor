@@ -647,3 +647,9 @@ type MountRootPathProvider interface {
 	// MountRootPath returns the root path of the mount rooted at vd in mountinfo.
 	MountRootPath(ctx context.Context, vd VirtualDentry) string
 }
+
+// ProcMountIdentityProvider supplies the filesystem type, mount source and
+// filesystem-specific options for a mount root in /proc/[pid]/{mounts,mountinfo}.
+type ProcMountIdentityProvider interface {
+	ProcMountIdentity(root VirtualDentry) (fsType, source, options string)
+}

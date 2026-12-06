@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/sys"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -902,5 +903,37 @@ func TestRDMASysfs(t *testing.T) {
 	// host's errno.
 	if _, err := readTestFile(s, nicLeaf+"/net/eth1/speed"); !errors.Is(err, unix.EINVAL) {
 		t.Errorf("reading speed of a down link returned %v, want EINVAL", err)
+	}
+}
+
+func TestNvidiaFSBlockTopology(t *testing.T) {
+	v := nvconf.NvidiaFSVolume{
+		Major: 259, Minor: 19,
+		NamespaceMajor: 259, NamespaceMinor: 9,
+		Name: "nvme4n7p2", Filesystem: "ext4", Namespace: "nvme4n7", Controller: "nvme4",
+		PCIPath:   "devices/pci0000:00/0000:00:03.0/0000:04:00.0",
+		Partition: 2, NamespaceID: 7, LogicalBlockSize: 4096,
+		Model: "test NVMe", WWID: "eui.abcd",
+	}
+	s := newTestSystemWithInternalData(t, &sys.InternalData{NvidiaFSVolumes: []nvconf.NvidiaFSVolume{v}})
+	defer s.Destroy()
+	for p, want := range map[string]string{
+		"/dev/block/259:19/partition":                          "2\n",
+		"/class/block/nvme4n7p2/dev":                           "259:19\n",
+		"/dev/block/259:19/uevent":                             "MAJOR=259\nMINOR=19\nDEVNAME=nvme4n7p2\nDEVTYPE=partition\nID_FS_TYPE=ext4\nID_FS_USAGE=filesystem\n",
+		"/block/nvme4n7/queue/logical_block_size":              "4096\n",
+		"/block/nvme4n7/integrity/device_is_integrity_capable": "0\n",
+		"/class/block/nvme4n7/device/transport":                "pcie\n",
+		"/class/nvme/nvme4/device/class":                       "0x010802\n",
+		"/bus/pci/drivers/nvme/0000:04:00.0/class":             "0x010802\n",
+	} {
+		got, err := readTestFile(s, p)
+		if err != nil || got != want {
+			t.Errorf("%s: got %q, %v; want %q", p, got, err, want)
+		}
+	}
+	if _, err := readTestFile(s,
+		"/dev/block/259:20/dev"); err == nil {
+		t.Error("unassigned device exists")
 	}
 }

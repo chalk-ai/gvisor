@@ -11,6 +11,7 @@ go_library(
         "ctrl.go",
         "frontend.go",
         "frontend_unsafe.go",
+        "nvfs.go",
         "nvgpu.go",
         "status.go",
         "uvm.go",

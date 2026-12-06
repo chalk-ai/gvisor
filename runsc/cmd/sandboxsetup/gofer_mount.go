@@ -620,7 +620,16 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 	nvproxyEnabled := specutils.NVProxyEnabled(spec, conf)
 	tpuproxyEnabled := specutils.TPUProxyEnabled(spec, conf)
 	rdmaproxyEnabled := specutils.RDMAEnabled(spec, conf)
+	if _, _, err := specutils.NvidiaFSAssignment(spec, conf); err != nil {
+		return err
+	}
 	for _, dev := range spec.Linux.Devices {
+		if _, ok := specutils.NvidiaFSMinor(dev.Path); ok {
+			if err := mountNvidiaFSDevice(dev, root, procPath); err != nil {
+				return fmt.Errorf("mounting %s: %w", dev.Path, err)
+			}
+			continue
+		}
 		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
 			continue
 		}
@@ -636,6 +645,25 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 		}
 	}
 	return nil
+}
+
+// mountNvidiaFSDevice binds the same inode that was verified against both
+// the requested major/minor and the driver's sysfs class.
+func mountNvidiaFSDevice(dev specs.LinuxDevice, root, procPath string) error {
+	node, err := specutils.OpenNvidiaFSNode(dev)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	dst, err := ResolveSymlinks(root, dev.Path)
+	if err != nil {
+		return err
+	}
+	if procPath == "" {
+		procPath = "/proc"
+	}
+	src := filepath.Join(procPath, "self", "fd", fmt.Sprint(node.Fd()))
+	return specutils.SafeSetupAndMount(src, dst, "bind", unix.MS_BIND, procPath)
 }
 
 // ResolveMounts resolves relative paths and symlinks in mount point

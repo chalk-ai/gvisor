@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
@@ -91,6 +92,7 @@ type Options struct {
 	ProcSelfFD            uint32
 	ProfileEnable         bool
 	NVProxy               bool
+	NvidiaFS              bool
 	NVProxyCaps           nvconf.DriverCaps
 	TPUProxy              bool
 	RDMAProxy             bool
@@ -136,6 +138,9 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "NVProxy=%t ", opt.NVProxy)
+	if opt.NvidiaFS {
+		sb.WriteString("NvidiaFS=true ")
+	}
 	fmt.Fprintf(&sb, "NVProxyCaps=%v ", opt.NVProxyCaps)
 	fmt.Fprintf(&sb, "TPUProxy=%t ", opt.TPUProxy)
 	fmt.Fprintf(&sb, "RDMAProxy=%t ", opt.RDMAProxy)
@@ -229,6 +234,11 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	if opt.NVProxy {
 		s.Merge(nvproxy.Filters(opt.NVProxyCaps))
+		if opt.NvidiaFS && opt.NVProxyCaps&nvconf.CapCompute != 0 {
+			for _, cmd := range []uint32{nvgpu.NVFS_IOCTL_MAP, nvgpu.NVFS_IOCTL_READ, nvgpu.NVFS_IOCTL_WRITE} {
+				s.Add(unix.SYS_IOCTL, seccomp.PerArg{seccomp.NonNegativeFD{}, seccomp.EqualTo(cmd)})
+			}
+		}
 	}
 	if opt.TPUProxy {
 		s.Merge(tpuproxy.Filters())

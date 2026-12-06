@@ -51,6 +51,52 @@ func NVProxyEnabled(spec *specs.Spec, conf *config.Config) bool {
 	return conf.NVProxy || AnnotationToBool(spec, AnnotationNVProxy) || GPUFunctionalityRequested(spec, conf)
 }
 
+// NvidiaFSMinor recognizes the canonical NVIDIA storage channel names. Each
+// channel is an entry point to the same driver, independent of GPU numbering.
+func NvidiaFSMinor(path string) (uint32, bool) {
+	suffix, ok := strings.CutPrefix(path, "/dev/nvidia-fs")
+	if !ok {
+		return 0, false
+	}
+	minor, err := strconv.ParseUint(suffix, 10, 32)
+	if err != nil || minor >= 16 || strconv.FormatUint(minor, 10) != suffix {
+		return 0, false
+	}
+	return uint32(minor), true
+}
+
+// NvidiaFSAssignment returns the host major and channel minors that the root
+// OCI specification explicitly assigns to nvproxy.
+func NvidiaFSAssignment(spec *specs.Spec, conf *config.Config) (uint32, []uint32, error) {
+	var major uint32
+	var minors []uint32
+	if spec.Linux == nil {
+		return 0, nil, nil
+	}
+	for _, dev := range spec.Linux.Devices {
+		if !strings.HasPrefix(dev.Path, "/dev/nvidia-fs") {
+			continue
+		}
+		minor, ok := NvidiaFSMinor(dev.Path)
+		if !ok || (dev.Type != "c" && dev.Type != "u") || int64(minor) != dev.Minor || dev.Major <= 0 || dev.Major > 0xfff {
+			return 0, nil, fmt.Errorf("invalid nvidia-fs device assignment %q (%s %d:%d)", dev.Path, dev.Type, dev.Major, dev.Minor)
+		}
+		if !conf.NVProxyNvidiaFS || !NVProxyEnabled(spec, conf) {
+			return 0, nil, fmt.Errorf("%s requires nvproxy and --nvproxy-nvidia-fs", dev.Path)
+		}
+		if !IsRootContainer(spec) {
+			return 0, nil, fmt.Errorf("%s must be assigned to the sandbox root container", dev.Path)
+		}
+		if (major != 0 && major != uint32(dev.Major)) || slices.Contains(minors, minor) {
+			return 0, nil, fmt.Errorf("inconsistent or duplicate nvidia-fs assignment %q", dev.Path)
+		}
+		major = uint32(dev.Major)
+		minors = append(minors, minor)
+	}
+	slices.Sort(minors)
+	return major, minors, nil
+}
+
 // GPUFunctionalityRequested returns true if the container should have access
 // to GPU functionality based on the spec.
 func GPUFunctionalityRequested(spec *specs.Spec, conf *config.Config) bool {

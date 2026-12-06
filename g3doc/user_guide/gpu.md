@@ -16,6 +16,84 @@ NVIDIA's driver on the host. It provides access to NVIDIA GPU-specific devices
 to the sandboxed application. The GPU application can run unmodified inside the
 sandbox and interact transparently with these devices.
 
+## Experimental GPUDirect Storage
+
+Enable `--nvproxy-nvidia-fs` for a sandbox that needs the synchronous cuFile
+API. The host must run NVIDIA's `nvidia-fs` module version 2.31.5. This is a
+separate driver from the NVIDIA GPU driver selected by nvproxy. The guest image
+needs CUDA and `libcufile`.
+
+cuFile maps shadow pages from an `nvidia-fs` channel and registers them
+with a GPU allocation. For a synchronous read or write, nvproxy translates
+the guest mapping and file descriptor. The host storage driver uses
+NVIDIA's peer DMA callbacks to transfer data between the NVMe device and
+GPU memory. The application opens an ordinary file on the assigned mount.
+See the [NVIDIA GDS architecture](https://docs.nvidia.com/gpudirect-storage/overview-guide/software-architecture.html)
+and the [nvidia-fs 2.31.5 ioctl definitions](https://github.com/NVIDIA/gds-nvidia-fs/blob/v2.31.5/src/nvfs-core.h).
+
+Assign the GPU, `/dev/nvidiactl`, and UVM as for a CUDA application. Include
+the regular GPU's actual `/dev/nvidiaN` character device in the root OCI
+specification. Use the **Device Minor** from the matching GPU's
+`/proc/driver/nvidia/gpus/<PCI address>/information`. NVIDIA's enumeration
+index can differ from the device minor.
+
+Also assign the `/dev/nvidia-fsN` character devices in `linux.devices`,
+using their actual host major and minor numbers. cuFile enumerates channels
+starting at zero. Assign a consecutive range beginning with
+`/dev/nvidia-fs0` (or all the channels listed by the host's
+`/proc/driver/nvidia-fs/devcount`). The channels are independent of the
+number of GPUs. Ordinary CUDA sandboxes can keep their existing settings.
+
+For file transfers, bind a directory on an ext4 filesystem directly backed
+by a local PCI NVMe namespace or partition whose driver has registered its
+DMA callbacks with `nvidia-fs`. The filesystem must use `data=ordered` and
+the namespace must report `device_is_integrity_capable=0`. Use
+`--directfs --file-access-mounts=shared --inode-numbers=passthrough` and
+open a regular file with `O_DIRECT`. The runtime verifies the mounted
+device and driver and projects its block identity into guest sysfs and
+mountinfo. RAID, device-mapper volumes, root overlays, network storage and
+unqualified files are outside the initial transfer path. Buffer registration
+can be used independently of storage qualification.
+
+The proxy implements the MAP, scalar synchronous READ and WRITE operations
+and the v2.31.5 REMOVE behavior. Use 4 KiB-aligned offsets and transfer
+sizes. The driver registers GPU virtual addresses against the host process,
+so this mode reserves GPU operations for one guest address space in the
+root container for the sandbox lifetime. Start another sandbox for a new
+GPU process. Batch I/O, asynchronous submission, RDMA key management and
+checkpoint/restore are unsupported in this mode. On systrap, cuFile can use
+the shadow address as a registration token. Direct application CPU access to
+those driver shadow pages faults with `SIGBUS`.
+
+### Verify a deployment
+
+Build the hardware probe from the repository on a machine with CUDA and
+cuFile development files, then place the binary and the accompanying
+`cufile-strict.json` in the GPU container image.
+
+```sh
+c++ -std=c++17 -O2 -I/usr/local/cuda/include \
+  test/gpu/nvidia_fs/cufile_probe.cc -L/usr/local/cuda/lib64 \
+  -Wl,-rpath,/usr/local/cuda/lib64 -lcudart -lcufile -o cufile_probe
+```
+
+Run the following checks natively and inside separate sandbox launches.
+These commands assume the probe is in `/bin`, its config is in `/etc`, and
+the intended volume is mounted on `/data`.
+
+```sh
+/bin/cufile_probe /etc/cufile-strict.json --buffer-only
+/bin/cufile_probe /etc/cufile-strict.json /data
+```
+
+The first command registers a 1 MiB GPU buffer. Compare host
+`/proc/driver/nvidia-fs/stats` before and after the run to verify the BAR1 map
+and release. The second command creates a temporary file and verifies a
+different pattern in each direction using independent CPU direct I/O. Run
+with cuFile compatibility mode and PCI P2PDMA disabled. To establish that
+both transfers used the module, capture the sandbox ioctl trace or the host
+driver's transfer counters as well.
+
 ## Environments
 
 The `runsc` flag `--nvproxy` must be specified to enable GPU support. gVisor

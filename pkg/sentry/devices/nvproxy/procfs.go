@@ -25,6 +25,9 @@ type ProcfsInfo struct {
 	// StaticFiles maps paths relative to /proc/driver/nvidia/ to the contents of
 	// files at those paths.
 	StaticFiles map[string]string
+
+	// NvidiaFSFiles contains the read-only files under /proc/driver/nvidia-fs.
+	NvidiaFSFiles map[string]string
 }
 
 // ProcfsInfoFromVFS returns procfs information for nvproxy devices registered
@@ -45,6 +48,24 @@ func ProcfsInfoFromVFS(vfsObj *vfs.VirtualFilesystem) *ProcfsInfo {
 	}
 	if nvp.devInfo.HaveMNCCManagement {
 		procfsInfo.StaticFiles["capabilities/mncc-mgmt"] = procfsCapability(nvp.devInfo.MNCCManagementDevMinor, 0o400)
+	}
+	if minors := nvp.devInfo.NvidiaFSMinors; len(minors) != 0 {
+		// cuFile enumerates [0, devcount). Publishing a dense prefix keeps
+		// unassigned channels out of the directory it tries to open.
+		count := 0
+		for _, minor := range minors {
+			if uint32(count) != minor {
+				break
+			}
+			count++
+		}
+		procfsInfo.NvidiaFSFiles = map[string]string{
+			"devcount":      fmt.Sprintf("%d\n", count),
+			"version":       "version: 2.31\n",
+			"modules":       nvp.nvidiaFSSettings.Modules,
+			"bridges":       nvp.nvidiaFSSettings.Bridges,
+			"peer_distance": nvp.nvidiaFSSettings.PeerDistance,
+		}
 	}
 	return procfsInfo
 }

@@ -224,6 +224,10 @@ type filesystem struct {
 	// root is the root dentry. root is immutable.
 	root *dentry
 
+	// nvidiaFSDevice is immutable after mount. The host grant is specific
+	// to this instance of the filesystem and is never restored.
+	nvidiaFSDevice *NvidiaFSBlockDevice `state:"nosave"`
+
 	// renameMu serves two purposes:
 	//
 	//	- It synchronizes path resolution with renaming initiated by this
@@ -477,6 +481,10 @@ const (
 //
 // +stateify savable
 type InternalFilesystemOptions struct {
+	// NvidiaFSDevices contains host-qualified storage devices that this
+	// mount is allowed to use for GPUDirect Storage.
+	NvidiaFSDevices []NvidiaFSBlockDevice `state:"nosave"`
+
 	// If UniqueID is non-empty, it is used to reassociate the filesystem with
 	// a new server FD during restoration from checkpoint.
 	UniqueID checkpoint.ResourceID
@@ -715,6 +723,8 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	// caller, and the other is held by fs to prevent the root from being "cached"
 	// and subsequently evicted.
 	fs.root.refs = atomicbitops.FromInt64(2)
+	fs.nvidiaFSDevice = fs.selectNvidiaFSBlockDevice(iopts.NvidiaFSDevices)
+	fs.iopts.NvidiaFSDevices = nil
 	return &fs.vfsfs, &fs.root.vfsd, nil
 }
 
@@ -1518,6 +1528,9 @@ func (d *dentry) statTo(stat *linux.Statx) {
 	stat.Mtime = linux.NsecToStatxTimestamp(d.inode.mtime.Load())
 	stat.DevMajor = linux.UNNAMED_MAJOR
 	stat.DevMinor = d.inode.devMinor
+	if dev := d.inode.nvidiaFSBlockDevice(); dev != nil {
+		stat.DevMajor, stat.DevMinor = dev.Major, dev.Minor
+	}
 	stat.RdevMajor = d.inode.rdevMajor
 	stat.RdevMinor = d.inode.rdevMinor
 }

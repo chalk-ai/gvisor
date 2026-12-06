@@ -21,6 +21,7 @@ go_library(
     srcs = [
         "dir_refs.go",
         "kcov.go",
+        "nvfs.go",
         "pci.go",
         "rdma.go",
         "save_restore.go",
@@ -42,6 +43,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/rdma",
+        "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/refs",
         "//pkg/sentry/arch",
         "//pkg/sentry/fsimpl/host",
@@ -76,6 +78,7 @@ go_test(
         "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
         "//pkg/rdma",
+        "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",

@@ -221,6 +221,9 @@ func (fd *frontendFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, 
 	if t == nil {
 		panic("Ioctl should be called from a task context")
 	}
+	if err := fd.dev.nvp.checkNvidiaFSOwner(t); err != nil {
+		return 0, err
+	}
 
 	if ctx.IsLogging(log.Debug) {
 		ctx.Debugf("nvproxy: frontend ioctl: nr = %d = %#x, argSize = %d", nr, nr, argSize)

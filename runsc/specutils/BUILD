@@ -14,6 +14,7 @@ go_library(
         "hooks.go",
         "namespace.go",
         "nvidia.go",
+        "nvidia_fs.go",
         "rdma.go",
         "restore.go",
         "seccomp.go",

@@ -231,6 +231,11 @@ type Boot struct {
 	// for the newest supported one.
 	nvidiaDriverVersion string
 
+	// These FDs carry the host topology and pin the audited storage driver
+	// across the chroot re-exec.
+	nvidiaFSSettingsFD int
+	nvidiaFSChannelFD  int
+
 	// These correspond to fields in nvconf.HostSettings, which is not used
 	// here because nvconf.HostSettings.FabricIMEXManagementDevMinor in
 	// particular is uint32 and there is no flag.Uint32Var().
@@ -327,6 +332,8 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 
 	// Nvidia driver properties.
 	f.StringVar(&b.nvidiaDriverVersion, "nvidia-driver-version", "", "Nvidia driver ABI version to use, or 'latest' for the newest supported one")
+	f.IntVar(&b.nvidiaFSChannelFD, "nvidia-fs-channel-fd", -1, "assigned nvidia-fs channel pinning the host driver")
+	f.IntVar(&b.nvidiaFSSettingsFD, "nvidia-fs-settings-fd", -1, "sealed storage driver settings for assigned nvidia-fs devices")
 	f.StringVar(&b.procDriverNvidiaParams, "nvidia-host-params", "", "value of /proc/driver/nvidia/params on the host")
 	f.Int64Var(&b.nvidiaFabricIMEXManagementDevMinor, "nvidia-fabric-imex-mgmt-minor", -1, "DeviceFileMinor in /proc/driver/nvidia/capabilities/fabric-imex-mgmt on the host")
 	f.Int64Var(&b.nvidiaMNCCManagementDevMinor, "nvidia-mncc-mgmt-minor", -1, "DeviceFileMinor in /proc/driver/nvidia/capabilities/mncc-mgmt on the host")
@@ -443,6 +450,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	}
 	timer.Reached("spec read")
 
+	var nvidiaFSFile *os.File
 	if specutils.NVProxyEnabled(spec, conf) {
 		if b.cpuDMALatencyFD < 0 {
 			// Best effort; requires root.
@@ -454,6 +462,38 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			}
 		}
 
+		_, fsMinors, err := specutils.NvidiaFSAssignment(spec, conf)
+		if err != nil {
+			util.Fatalf("nvidia-fs device assignment: %v", err)
+		}
+		if len(fsMinors) != 0 && b.nvidiaFSSettingsFD < 0 {
+			channel, err := specutils.OpenNvidiaFSChannel(spec, fsMinors[0])
+			if err != nil {
+				util.Fatalf("opening assigned nvidia-fs channel: %v", err)
+			}
+			defer channel.Close()
+			if _, err := unix.FcntlInt(channel.Fd(), unix.F_SETFD, 0); err != nil {
+				util.Fatalf("preserving nvidia-fs channel across exec: %v", err)
+			}
+			b.nvidiaFSChannelFD = int(channel.Fd())
+			argOverride["nvidia-fs-channel-fd"] = strconv.Itoa(b.nvidiaFSChannelFD)
+			settings, err := specutils.CollectNvidiaFSSettings(spec, conf.DirectFS, b.goferMountConfs.GetArray())
+			if err != nil {
+				util.Fatalf("discovering nvidia-fs: %v", err)
+			}
+			f, err := specutils.SealedJSONFile("nvidia-fs.json", settings)
+			if err != nil {
+				util.Fatalf("saving nvidia-fs settings: %v", err)
+			}
+			if _, err := unix.FcntlInt(f.Fd(), unix.F_SETFD, 0); err != nil {
+				util.Fatalf("preserving nvidia-fs settings across exec: %v", err)
+			}
+			b.nvidiaFSSettingsFD = int(f.Fd())
+			argOverride["nvidia-fs-settings-fd"] = strconv.Itoa(b.nvidiaFSSettingsFD)
+			nvidiaFSFile = f
+		} else if b.nvidiaFSChannelFD >= 0 {
+			defer unix.Close(b.nvidiaFSChannelFD)
+		}
 		if b.procDriverNvidiaParams == "" {
 			driverCaps, driverCapsErr := specutils.NVProxyDriverCapsAllowed(conf)
 			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
@@ -718,6 +758,18 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		timer.Reached("RDMA snapshot loaded")
 	}
 
+	var nvidiaFS *nvconf.NvidiaFSSettings
+	if b.nvidiaFSSettingsFD >= 0 {
+		if nvidiaFSFile == nil {
+			nvidiaFSFile = os.NewFile(uintptr(b.nvidiaFSSettingsFD), "nvidia-fs.json")
+		}
+		nvidiaFS = new(nvconf.NvidiaFSSettings)
+		if err := json.NewDecoder(nvidiaFSFile).Decode(nvidiaFS); err != nil {
+			util.Fatalf("reading nvidia-fs settings: %v", err)
+		}
+		nvidiaFSFile.Close()
+	}
+
 	// Create the loader.
 	bootArgs := boot.Args{
 		ID:                  f.Arg(0),
@@ -749,6 +801,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		ProfileOpts:         profile.MakeOpts(&b.profileFDs, conf.ProfileGCInterval),
 		NvidiaDriverVersion: nvidiaDriverVersion,
 		NvidiaHostSettings: &nvconf.HostSettings{
+			NvidiaFS:                     nvidiaFS,
 			ProcDriverNvidiaParams:       b.procDriverNvidiaParams,
 			HaveFabricIMEXManagement:     b.nvidiaFabricIMEXManagementDevMinor >= 0,
 			FabricIMEXManagementDevMinor: uint32(b.nvidiaFabricIMEXManagementDevMinor),

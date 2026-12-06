@@ -80,6 +80,9 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 		}
 	}
 	if spec.Linux != nil {
+		if _, _, err := specutils.NvidiaFSAssignment(spec, conf); err != nil {
+			return nil, err
+		}
 		filter := newSpecDeviceFilter(conf, spec)
 		for _, dev := range spec.Linux.Devices {
 			if !filter.needsHostAccess(&dev) {
@@ -127,6 +130,7 @@ type specDeviceFilter struct {
 	// nvproxy, tpuproxy and rdmaproxy are true if the device proxy is
 	// enabled.
 	nvproxy, tpuproxy, rdmaproxy bool
+	nvidiaFS                     bool
 }
 
 func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter {
@@ -134,6 +138,7 @@ func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter
 		hooks:       spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0,
 		passthrough: conf.CharacterDevicePolicy.AllowsPassthrough(),
 		nvproxy:     specutils.NVProxyEnabled(spec, conf),
+		nvidiaFS:    conf.NVProxyNvidiaFS,
 		tpuproxy:    specutils.TPUProxyEnabled(spec, conf),
 		rdmaproxy:   specutils.RDMAEnabled(spec, conf),
 	}
@@ -147,6 +152,9 @@ func (f *specDeviceFilter) needsHostAccess(dev *specs.LinuxDevice) bool {
 	}
 	if (dev.Type == "c" || dev.Type == "u") && f.passthrough {
 		return true
+	}
+	if _, ok := specutils.NvidiaFSMinor(dev.Path); ok {
+		return f.nvproxy && f.nvidiaFS && (dev.Type == "c" || dev.Type == "u")
 	}
 	// Device proxies use the devices that the gofer mounts for the dev gofer.
 	return sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy)

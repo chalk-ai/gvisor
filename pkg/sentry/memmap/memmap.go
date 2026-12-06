@@ -408,6 +408,9 @@ type MMapOpts struct {
 	// guaranteed not to be modified outside the sentry's purview.
 	SentryOwnedContent bool
 
+	// DontFork initializes the mapping with Linux VM_DONTCOPY semantics.
+	DontFork bool
+
 	// If EagerForkCopy is true, private pages in the mapping are copied into
 	// the child immediately on fork, rather than being shared as COW
 	// between the parent and the child. This guarantees that later writes to

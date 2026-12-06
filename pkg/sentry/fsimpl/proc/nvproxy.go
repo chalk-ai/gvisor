@@ -100,7 +100,13 @@ func (fs *filesystem) addNvproxyFiles(ctx context.Context, root *auth.Credential
 			panic(fmt.Sprintf("unexpected node type %T", node))
 		}
 	}
-	contents["driver"] = fs.newStaticDir(ctx, root, map[string]kernfs.Inode{
-		"nvidia": inodeFromNode(nvidiaDir),
-	})
+	drivers := map[string]kernfs.Inode{"nvidia": inodeFromNode(nvidiaDir)}
+	if len(procInfo.NvidiaFSFiles) != 0 {
+		files := make(map[string]kernfs.Inode)
+		for name, data := range procInfo.NvidiaFSFiles {
+			files[name] = fs.newInode(ctx, root, 0o444, newStaticFile(data))
+		}
+		drivers["nvidia-fs"] = fs.newStaticDir(ctx, root, files)
+	}
+	contents["driver"] = fs.newStaticDir(ctx, root, drivers)
 }

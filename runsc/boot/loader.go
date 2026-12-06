@@ -1550,7 +1550,12 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
+		_, fsMinors, err := specutils.NvidiaFSAssignment(l.root.spec, l.root.conf)
+		if err != nil {
+			return err
+		}
 		opts := filter.Options{
+			NvidiaFS:              len(fsMinors) != 0,
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,

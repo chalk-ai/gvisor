@@ -410,6 +410,9 @@ type Config struct {
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
+	// NVProxyNvidiaFS permits explicitly assigned GPUDirect Storage devices.
+	NVProxyNvidiaFS bool `flag:"nvproxy-nvidia-fs"`
+
 	// NVProxyDocker is deprecated. Please use nvidia-container-runtime or
 	// `docker run --gpus` directly. For backward compatibility, this has the
 	// effect of injecting nvidia-container-runtime-hook as a prestart hook.
