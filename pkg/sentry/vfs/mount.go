@@ -1952,8 +1952,9 @@ func (vfs *VirtualFilesystem) GenerateProcMounts(ctx context.Context, taskRootDi
 		if mntOpts.Flags.NoATime {
 			opts += ",noatime"
 		}
-		if mopts := mnt.fs.Impl().MountOptions(); mopts != "" {
-			opts += "," + mopts
+		fsType, source, fsOpts := procMountIdentity(mntRootVD)
+		if fsOpts != "" {
+			opts += "," + fsOpts
 		}
 
 		// Format:
@@ -1961,7 +1962,7 @@ func (vfs *VirtualFilesystem) GenerateProcMounts(ctx context.Context, taskRootDi
 		//
 		// The "needs dump" and "fsck order" flags are always 0, which
 		// is allowed.
-		fmt.Fprintf(buf, "%s %s %s %s %d %d\n", "none", path, mnt.fs.FilesystemType().Name(), opts, 0, 0)
+		fmt.Fprintf(buf, "%s %s %s %s %d %d\n", source, path, fsType, opts, 0, 0)
 	}
 	return nil
 }
@@ -2104,15 +2105,27 @@ func (vfs *VirtualFilesystem) GenerateProcMountInfo(ctx context.Context, taskRoo
 		fmt.Fprintf(buf, "- ")
 
 		// (9) Filesystem type.
-		fmt.Fprintf(buf, "%s ", mnt.fs.FilesystemType().Name())
+		fsType, source, fsOpts := procMountIdentity(mntRootVD)
+		fmt.Fprintf(buf, "%s ", fsType)
 
 		// (10) Mount source: filesystem-specific information or "none".
-		fmt.Fprintf(buf, "none ")
+		fmt.Fprintf(buf, "%s ", source)
 
 		// (11) Superblock options, and final newline.
-		fmt.Fprintf(buf, "%s\n", superBlockOpts(pathFromRoot, mnt))
+		fmt.Fprintf(buf, "%s\n", superBlockOpts(pathFromRoot, mnt, fsOpts))
 	}
 	return nil
+}
+
+func procMountIdentity(root VirtualDentry) (fsType, escapedSource, options string) {
+	if p, ok := root.mount.fs.Impl().(ProcMountIdentityProvider); ok {
+		fsType, source, options := p.ProcMountIdentity(root)
+		if source != "none" {
+			source = manglePath(source)
+		}
+		return fsType, source, options
+	}
+	return root.mount.fs.FilesystemType().Name(), "none", root.mount.fs.Impl().MountOptions()
 }
 
 // manglePath replaces ' ', '\t', '\n', and '\\' with their octal equivalents.
@@ -2124,7 +2137,7 @@ func manglePath(p string) string {
 
 // superBlockOpts returns the super block options string for the mount at
 // the given path.
-func superBlockOpts(mountPath string, mnt *Mount) string {
+func superBlockOpts(mountPath string, mnt *Mount, fsOptions string) string {
 	// Compose super block options by combining global mount flags with
 	// FS-specific mount options.
 	opts := "rw"
@@ -2132,8 +2145,8 @@ func superBlockOpts(mountPath string, mnt *Mount) string {
 		opts = "ro"
 	}
 
-	if mopts := mnt.fs.Impl().MountOptions(); mopts != "" {
-		opts += "," + mopts
+	if fsOptions != "" {
+		opts += "," + fsOptions
 	}
 
 	// NOTE(b/147673608): If the mount is a ramdisk-based fake cgroupfs, we also

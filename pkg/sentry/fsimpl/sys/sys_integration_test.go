@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/sys"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -902,5 +903,47 @@ func TestRDMASysfs(t *testing.T) {
 	// host's errno.
 	if _, err := readTestFile(s, nicLeaf+"/net/eth1/speed"); !errors.Is(err, unix.EINVAL) {
 		t.Errorf("reading speed of a down link returned %v, want EINVAL", err)
+	}
+}
+
+func TestNvidiaFSBlockTopology(t *testing.T) {
+	v := nvconf.NvidiaFSVolume{
+		Major: 259, Minor: 19,
+		NamespaceMajor: 259, NamespaceMinor: 9,
+		Name: "nvme4n7p2", Filesystem: "ext4", Namespace: "nvme4n7", Controller: "nvme4",
+		PCIPath:   "devices/pci0000:00/0000:00:03.0/0000:04:00.0",
+		Partition: 2, NamespaceID: 7, LogicalBlockSize: 4096,
+		Model: "test NVMe", WWID: "eui.abcd",
+	}
+	virtio := nvconf.NvidiaFSVolume{
+		Major: 253, Minor: 33, Name: "vdc1", Filesystem: "ext4",
+		PCIPath: "devices/pci0000:00/0000:00:02.6/0000:07:00.0", Partition: 1, LogicalBlockSize: 512,
+		Virtio: &nvconf.VirtioBlock{Device: "virtio6", Disk: "vdc", DiskMajor: 253, DiskMinor: 32},
+	}
+	s := newTestSystemWithInternalData(t, &sys.InternalData{NvidiaFSVolumes: []nvconf.NvidiaFSVolume{v, virtio}})
+	defer s.Destroy()
+	for p, want := range map[string]string{
+		"/dev/block/253:33/uevent":                             "MAJOR=253\nMINOR=33\nDEVNAME=vdc1\nDEVTYPE=partition\nID_FS_TYPE=ext4\nID_FS_USAGE=filesystem\n",
+		"/dev/block/253:33/partition":                          "1\n",
+		"/class/block/vdc/queue/logical_block_size":            "512\n",
+		"/bus/virtio/drivers/virtio_blk/virtio6/block/vdc/dev": "253:32\n",
+		"/dev/block/259:19/partition":                          "2\n",
+		"/class/block/nvme4n7p2/dev":                           "259:19\n",
+		"/dev/block/259:19/uevent":                             "MAJOR=259\nMINOR=19\nDEVNAME=nvme4n7p2\nDEVTYPE=partition\nID_FS_TYPE=ext4\nID_FS_USAGE=filesystem\n",
+		"/block/nvme4n7/queue/logical_block_size":              "4096\n",
+		"/block/nvme4n7/integrity/device_is_integrity_capable": "0\n",
+		"/class/block/nvme4n7/device/transport":                "pcie\n",
+		"/class/nvme/nvme4/device/class":                       "0x010802\n",
+		"/bus/pci/drivers/nvme/0000:04:00.0/class":             "0x010802\n",
+	} {
+		got, err := readTestFile(s, p)
+		if err != nil || got != want {
+			t.Errorf("%s: got %q, %v; want %q", p, got, err, want)
+		}
+	}
+	for _, absent := range []string{"/dev/block/259:20/dev", "/dev/block/253:34/dev", "/bus/pci/drivers/nvme/0000:07:00.0/class"} {
+		if _, err := readTestFile(s, absent); err == nil {
+			t.Errorf("unexpected sysfs entry %s", absent)
+		}
 	}
 }

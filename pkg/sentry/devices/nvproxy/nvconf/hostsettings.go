@@ -24,9 +24,28 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 )
 
+// NvidiaFSVersion is the release whose ioctl layouts nvproxy implements.
+// The ioctl command words do not encode the actual size of their arguments.
+const NvidiaFSVersion = "2.31.5"
+
+// NvidiaFSSettings holds the host-side discovery results for a sandbox.
+// Volumes is keyed by the source of an explicit OCI bind mount.
+type NvidiaFSSettings struct {
+	Version      string
+	Modules      string
+	Bridges      string
+	PeerDistance string
+	Volumes      map[string]NvidiaFSVolume
+	// NFS describes the single NFS bind source delegated to this sandbox.
+	NFS *NvidiaFSNFS
+}
+
 // HostSettings contains properties of the host Nvidia driver that must be
 // observed before filter installation, or entering a chroot or pivot_root.
 type HostSettings struct {
+	// NvidiaFS is present for explicitly assigned storage channels.
+	NvidiaFS *NvidiaFSSettings
+
 	// ProcDriverNvidiaParams is the contents of /proc/driver/nvidia/params.
 	ProcDriverNvidiaParams string
 

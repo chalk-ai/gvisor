@@ -68,6 +68,69 @@ func testProcess(mode string) *exec.Cmd {
 	return cmd
 }
 
+func TestNvidiaFSPeerDistance(t *testing.T) {
+	const header = "gpu peer peerrank p2pdist link gen numa np2p class\n"
+	input := header +
+		"0000:da:00.0 0000:4a:00.0 0x71 0x02 0x04 0x04 0x00 8192 nvme\n" +
+		"0000:91:00.0 0000:4a:00.0 0x72 0x03 0x04 0x04 0x00 4096 nvme\n" +
+		"0000:da:00.0 0000:4b:00.0 0x73 0x04 0x04 0x04 0x00 2048 network\n"
+	want := header + "0000:da:00.0\t0000:4a:00.0\t0x71\t0x02\t0x04\t0x04\t0x00\t0\tnvme\n"
+	got, routes, err := nvidiaFSPeerDistance(input, map[string]bool{"0000:da:00.0": true}, map[string]bool{"0000:4a:00.0": true})
+	if err != nil || got != want || len(routes) != 1 || !routes["0000:4a:00.0"] {
+		t.Errorf("got %q, routes %v, %v; want %q", got, routes, err, want)
+	}
+	got, _, err = nvidiaFSPeerDistance(input, nil, nil)
+	if err != nil || got != header {
+		t.Errorf("no qualified endpoints: got %q, %v; want %q", got, err, header)
+	}
+	if _, _, err := nvidiaFSPeerDistance("unknown", nil, nil); err == nil {
+		t.Error("accepted unknown topology format")
+	}
+}
+
+func TestNvidiaFSAssignment(t *testing.T) {
+	device := func(path string, minor int64) specs.LinuxDevice {
+		return specs.LinuxDevice{Path: path, Type: "c", Major: 508, Minor: minor}
+	}
+	zero := device("/dev/nvidia-fs0", 0)
+	last := device("/dev/nvidia-fs15", 15)
+	last.Type = "u"
+	for _, tc := range []struct {
+		name                     string
+		devices                  []specs.LinuxDevice
+		disabled, child, wantErr bool
+		want                     []uint32
+	}{
+		{name: "unassigned"},
+		{name: "other GPU device", devices: []specs.LinuxDevice{device("/dev/nvidia-uvm", 0)}},
+		{name: "canonical char nodes", devices: []specs.LinuxDevice{last, zero}, want: []uint32{0, 15}},
+		{name: "disabled", devices: []specs.LinuxDevice{zero}, disabled: true, wantErr: true},
+		{name: "child assignment", devices: []specs.LinuxDevice{zero}, child: true, wantErr: true},
+		{name: "no suffix", devices: []specs.LinuxDevice{device("/dev/nvidia-fs", 0)}, wantErr: true},
+		{name: "leading zero", devices: []specs.LinuxDevice{device("/dev/nvidia-fs01", 1)}, wantErr: true},
+		{name: "out of range", devices: []specs.LinuxDevice{device("/dev/nvidia-fs16", 16)}, wantErr: true},
+		{name: "wrong minor", devices: []specs.LinuxDevice{device("/dev/nvidia-fs1", 0)}, wantErr: true},
+		{name: "duplicate", devices: []specs.LinuxDevice{zero, zero}, wantErr: true},
+		{name: "block node", devices: []specs.LinuxDevice{{Path: zero.Path, Type: "b", Major: zero.Major}}, wantErr: true},
+		{name: "mixed majors", devices: []specs.LinuxDevice{zero, {Path: last.Path, Type: "c", Major: 507, Minor: 15}}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &specs.Spec{Linux: &specs.Linux{Devices: tc.devices}}
+			if tc.child {
+				spec.Annotations = map[string]string{ContainerdContainerTypeAnnotation: "container"}
+			}
+			conf := &config.Config{NVProxy: true}
+			if !tc.disabled {
+				conf.NVProxyNvidiaFS = config.NvidiaFSAssigned
+			}
+			major, minors, err := NvidiaFSAssignment(spec, conf)
+			if (err != nil) != tc.wantErr || !reflect.DeepEqual(minors, tc.want) || (len(minors) != 0 && major != 508) {
+				t.Errorf("got major=%d, minors=%v, error=%v; want minors=%v, error=%t", major, minors, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestFixConfigBundleValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -1794,5 +1857,25 @@ func TestApplyResolvedMounts(t *testing.T) {
 				t.Errorf("mount configs = %#v after an error, want %#v", confs, tc.confs)
 			}
 		})
+	}
+}
+
+func TestNFSWorkerUID(t *testing.T) {
+	const status = "Uid:\t0\t0\t0\t0\n"
+	for _, tc := range []struct {
+		mapping, status string
+		uid             uint
+		ok              bool
+	}{
+		{"0 65534 1", status, 65534, true},
+		{"0 0 4294967295", status, 65534, false},
+		{"0 0 1", status, 0, false},
+		{"0 65533 1", status, 65534, false},
+		{"0 65534 1\n1 0 1", status, 65534, false},
+		{"0 65534 1", "Uid:\t0\t0\t0\t1", 65534, false},
+	} {
+		if got := nfsWorkerUIDMatches(tc.mapping, tc.status, tc.uid); got != tc.ok {
+			t.Errorf("mapping %q, status %q, host UID %d: got %t, want %t", tc.mapping, tc.status, tc.uid, got, tc.ok)
+		}
 	}
 }

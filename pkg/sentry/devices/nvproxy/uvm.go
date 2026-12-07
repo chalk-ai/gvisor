@@ -141,6 +141,9 @@ func uvmIoctl(ctx context.Context, nvp *nvproxy, hostFD int32, fd *uvmFD, toolsF
 	if t == nil {
 		panic("Ioctl should be called from a task context")
 	}
+	if err := nvp.checkNvidiaFSOwner(t); err != nil {
+		return 0, err
+	}
 
 	if ctx.IsLogging(log.Debug) {
 		ctx.Debugf("nvproxy: uvm ioctl %d = %#x", cmd, cmd)

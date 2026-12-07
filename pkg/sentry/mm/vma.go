@@ -129,6 +129,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		private:        opts.Private,
 		growsDown:      opts.GrowsDown,
 		isStack:        opts.Stack,
+		dontfork:       opts.DontFork,
 		eagerForkCopy:  opts.EagerForkCopy,
 		sealed:         opts.Sealed,
 		mlockMode:      opts.MLockMode,

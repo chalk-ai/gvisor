@@ -174,6 +174,9 @@ func MakeDeviceRemapping(oldIDs, newIDs []DeviceRemapID) (*DeviceRemapping, erro
 
 // beforeSave is invoked by stateify.
 func (nvp *nvproxy) beforeSave() {
+	if nvp.devInfo.NvidiaFSDevMajor != 0 {
+		panic("nvproxy: checkpointing with nvidia-fs enabled is unsupported")
+	}
 	// No need to hold any locks since the sandbox is paused.
 	// This avoids lock inversion between nvp.clientsMu and rootClient.objsMu.
 	for _, client := range nvp.clients {

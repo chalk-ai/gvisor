@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/bitmap"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -53,6 +54,11 @@ import (
 // rdmaSysfsDirs is the output of newRDMASysfs: subtrees for GetFilesystem
 // to graft into the overall /sys hierarchy.
 type rdmaSysfsDirs struct {
+	// busVirtio describes the virtio-blk devices backing assigned bind mounts.
+	busVirtio kernfs.Inode
+	// block and devBlock populate /sys/block and /sys/dev/block for GDS.
+	block    map[string]kernfs.Inode
+	devBlock map[string]kernfs.Inode
 	// devices maps the pciXXXX:YY root-complex names to their subtrees,
 	// to be added under /sys/devices.
 	devices map[string]kernfs.Inode
@@ -104,7 +110,11 @@ func (t *rdmaDirTree) get(relPath string) *rdmaDirTree {
 }
 
 // newRDMASysfs builds the RDMA sysfs subtrees from snap.
-func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials, snap *rdma.Snapshot) (*rdmaSysfsDirs, error) {
+func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials, snap *rdma.Snapshot, volumes []nvconf.NvidiaFSVolume) (*rdmaSysfsDirs, error) {
+	hasRDMA := snap != nil
+	if !hasRDMA {
+		snap = &rdma.Snapshot{}
+	}
 	root := newRDMADirTree()
 	classIB := map[string]string{}     // ibdev -> symlink target
 	classUverbs := map[string]string{} // uverbsN -> symlink target
@@ -260,6 +270,9 @@ func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials,
 		busPCIDevices: map[string]kernfs.Inode{},
 		busPCIDrivers: map[string]kernfs.Inode{},
 	}
+	if err := fs.addNvidiaFSVolumes(ctx, creds, root, out, volumes); err != nil {
+		return nil, err
+	}
 	devicesTree, ok := root.children["devices"]
 	if !ok {
 		return nil, fmt.Errorf("RDMA snapshot contains no devices/ paths")
@@ -268,12 +281,14 @@ func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials,
 		out.devices[name] = fs.buildRDMADir(ctx, creds, sub)
 	}
 
-	out.class["infiniband"] = fs.newDir(ctx, creds, defaultSysDirMode, fs.symlinkFarm(ctx, creds, classIB))
-	uverbsEntries := fs.symlinkFarm(ctx, creds, classUverbs)
-	if snap.VerbsABIVersion != "" {
-		uverbsEntries["abi_version"] = fs.newStaticFile(ctx, creds, defaultSysMode, snap.VerbsABIVersion)
+	if hasRDMA {
+		out.class["infiniband"] = fs.newDir(ctx, creds, defaultSysDirMode, fs.symlinkFarm(ctx, creds, classIB))
+		uverbsEntries := fs.symlinkFarm(ctx, creds, classUverbs)
+		if snap.VerbsABIVersion != "" {
+			uverbsEntries["abi_version"] = fs.newStaticFile(ctx, creds, defaultSysMode, snap.VerbsABIVersion)
+		}
+		out.class["infiniband_verbs"] = fs.newDir(ctx, creds, defaultSysDirMode, uverbsEntries)
 	}
-	out.class["infiniband_verbs"] = fs.newDir(ctx, creds, defaultSysDirMode, uverbsEntries)
 	if len(classNet) > 0 {
 		out.class["net"] = fs.newDir(ctx, creds, defaultSysDirMode, fs.symlinkFarm(ctx, creds, classNet))
 	}

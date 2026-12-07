@@ -111,3 +111,28 @@ func TestDoNotAddNewFlagsToAllowlist(t *testing.T) {
 		t.Errorf("Cannot add new boolean flags to allowlist")
 	}
 }
+
+func TestNvidiaFSFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		mode    NvidiaFSMode
+		wantErr bool
+	}{
+		{nil, NvidiaFSDisabled, false},
+		{[]string{"--nvproxy-nvidia-fs"}, NvidiaFSAssigned, false},
+		{[]string{"--nvproxy-nvidia-fs=false"}, NvidiaFSDisabled, false},
+		{[]string{"--nvproxy-nvidia-fs=assigned", "--directfs", "--nvproxy-nfs-mount=/mnt/work", "--nvproxy-nfs-host-uid=20001"}, NvidiaFSAssigned, false},
+		{[]string{"--nvproxy-nvidia-fs=assigned", "--nvproxy-nfs-mount=/mnt/work"}, NvidiaFSDisabled, true},
+		{[]string{"--nvproxy-nvidia-fs=disabled", "--nvproxy-nfs-mount=/mnt/work", "--nvproxy-nfs-host-uid=20001"}, NvidiaFSDisabled, true},
+	} {
+		fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+		RegisterFlags(fs)
+		if err := fs.Parse(tc.args); err != nil {
+			t.Fatalf("parse %v: %v", tc.args, err)
+		}
+		conf, err := NewFromFlags(fs)
+		if (err != nil) != tc.wantErr || (err == nil && conf.NVProxyNvidiaFS != tc.mode) {
+			t.Errorf("NewFromFlags(%v): mode %v expected, wantErr %t, got %v, %v", tc.args, tc.mode, tc.wantErr, conf, err)
+		}
+	}
+}

@@ -45,6 +45,9 @@ type savedDentryRW struct {
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	if fs.nvidiaFSNFS != nil {
+		return fmt.Errorf("cannot checkpoint an authenticated NFS/RDMA mount")
+	}
 	if len(fs.iopts.UniqueID.Path) == 0 {
 		return fmt.Errorf("gofer.filesystem with no UniqueID cannot be saved")
 	}

@@ -15,8 +15,11 @@
 package gofer
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -25,12 +28,14 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -215,6 +220,7 @@ type recycledInoConnImpl struct {
 	mu         sync.Mutex
 	rootStat   lisafs.Statx
 	targetStat lisafs.Statx
+	rootPath   string
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -232,10 +238,18 @@ func (s *recycledInoConnImpl) setTargetStat(st lisafs.Statx) {
 // +checklocksread:c.server.renameMu
 // +checklocksexclude:c.fdsMu
 func (s *recycledInoConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
+	hostFD := -1
+	if s.rootPath != "" {
+		var err error
+		hostFD, err = unix.Open(s.rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, lisafs.Statx{}, -1, err
+		}
+	}
 	mountNode.IncRef()
 	fd := &recycledInoControlFD{connImpl: s, isRoot: true, stat: s.rootStat}
 	fd.Init(c, mountNode, linux.ModeDirectory, fd)
-	return fd.FD(), s.rootStat, -1, nil
+	return fd.FD(), s.rootStat, hostFD, nil
 }
 
 func (s *recycledInoConnImpl) MaxMessageSize() uint32 {
@@ -341,6 +355,11 @@ func mountTestLisafsFS(t *testing.T, targetStat lisafs.Statx) (context.Context, 
 
 func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts string) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
+	return mountTestGoferFS(t, targetStat, extraOpts, "")
+}
+
+func mountTestGoferFS(t *testing.T, targetStat lisafs.Statx, extraOpts, rootPath string, devices ...NvidiaFSBlockDevice) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
+	t.Helper()
 	ctx := contexttest.Context(t)
 	creds := auth.CredentialsFromContext(ctx)
 
@@ -361,6 +380,7 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 			Ino:      1,
 		},
 		targetStat: targetStat,
+		rootPath:   rootPath,
 	}
 	conn, err := srv.CreateConnection(serverSock, "/", lisafs.ConnectionOpts{WalkStatSupported: true}, connImpl)
 	if err != nil {
@@ -391,7 +411,8 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 	}
 	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			Data: data,
+			Data:         data,
+			InternalData: InternalFilesystemOptions{NvidiaFSDevices: devices},
 		},
 	}, nil)
 	if err != nil {
@@ -504,6 +525,240 @@ type recordingMappingSpace struct {
 
 func (ms *recordingMappingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.InvalidateOpts) {
 	ms.inv = append(ms.inv, ar)
+}
+
+func TestNvidiaFSInodeEligibility(t *testing.T) {
+	dev := NvidiaFSBlockDevice{Major: 259, Minor: 2}
+	direct := unix.Statx_t{
+		Dev_major: 259, Dev_minor: 2, Mode: unix.S_IFREG | 0600,
+		Mask: unix.STATX_TYPE | unix.STATX_DIOALIGN, Dio_mem_align: 512, Dio_offset_align: 4096,
+	}
+	if !dev.allowsDirectIO(&direct) {
+		t.Fatal("eligible inode rejected")
+	}
+	for name, change := range map[string]func(*unix.Statx_t){
+		"other device":      func(st *unix.Statx_t) { st.Dev_minor++ },
+		"block node":        func(st *unix.Statx_t) { st.Mode = unix.S_IFBLK },
+		"unknown alignment": func(st *unix.Statx_t) { st.Mask &^= unix.STATX_DIOALIGN },
+		"buffered inode":    func(st *unix.Statx_t) { st.Dio_mem_align = 0 },
+		"unaligned offset":  func(st *unix.Statx_t) { st.Dio_offset_align = 8192 },
+		"encrypted":         func(st *unix.Statx_t) { st.Attributes = unix.STATX_ATTR_ENCRYPTED },
+		"dax":               func(st *unix.Statx_t) { st.Attributes = unix.STATX_ATTR_DAX },
+		"verity":            func(st *unix.Statx_t) { st.Attributes = unix.STATX_ATTR_VERITY },
+		"append-only":       func(st *unix.Statx_t) { st.Attributes = unix.STATX_ATTR_APPEND },
+		"immutable":         func(st *unix.Statx_t) { st.Attributes = unix.STATX_ATTR_IMMUTABLE },
+	} {
+		st := direct
+		change(&st)
+		if dev.allowsDirectIO(&st) {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+func TestNvidiaFSDirectFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data")
+	if err := os.WriteFile(path, nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := unix.Open(path, unix.O_DIRECT|unix.O_RDWR, 0)
+	if err == unix.EINVAL || err == unix.EOPNOTSUPP {
+		t.Skipf("temporary directory does not support O_DIRECT: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(probe)
+	var original unix.Stat_t
+	if err := unix.Fstat(probe, &original); err != nil {
+		t.Fatal(err)
+	}
+	procFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldProcFD := procSelfFD
+	SetProcSelfFD(procFD)
+	t.Cleanup(func() {
+		SetProcSelfFD(oldProcFD)
+		unix.Close(procFD)
+	})
+	dev := NvidiaFSBlockDevice{
+		Major: unix.Major(original.Dev), Minor: unix.Minor(original.Dev),
+		Name: "nvme14n2p1", FSType: "ext4", DirectIO: true,
+	}
+	// An unassigned mount of the same host directory keeps its guest identity
+	// and cannot supply a storage FD, even when the host supports direct I/O.
+	uc, ucreds, _, uvfs, uroot := mountTestGoferFS(t, lisafs.Statx{}, moptDirectfs, dir)
+	ucreds = auth.NewUserCredentials(auth.KUID(original.Uid), auth.KGID(original.Gid), nil, nil, ucreds.UserNamespace)
+	upath := vfs.PathOperation{Root: uroot, Start: uroot, Path: fspath.Parse("data")}
+	unassigned, err := uvfs.OpenAt(uc, ucreds, &upath, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unassigned.DecRef(uc) })
+	if fs, err := uvfs.StatFSAt(uc, ucreds, &upath); err != nil || fs.Type != linux.V9FS_MAGIC {
+		t.Fatalf("unassigned statfs: %#x, %v", fs.Type, err)
+	}
+	if stat, err := unassigned.Stat(uc, vfs.StatOptions{}); err != nil || stat.DevMajor != linux.UNNAMED_MAJOR {
+		t.Fatalf("unassigned stat: %d:%d, %v", stat.DevMajor, stat.DevMinor, err)
+	}
+	var proc bytes.Buffer
+	if err := uvfs.GenerateProcMountInfo(uc, uroot, &proc); err != nil || !strings.Contains(proc.String(), " - 9p none rw,trans=fd") || strings.Contains(proc.String(), "data=ordered") {
+		t.Fatalf("unassigned mountinfo = %q, %v", proc.String(), err)
+	}
+	proc.Reset()
+	if err := uvfs.GenerateProcMounts(uc, uroot, &proc); err != nil || !strings.Contains(proc.String(), "none / 9p rw,trans=fd") || strings.Contains(proc.String(), "data=ordered") {
+		t.Fatalf("unassigned mounts = %q, %v", proc.String(), err)
+	}
+	forbid := func(int) (int64, error) {
+		t.Fatal("unqualified filesystem reached device transfer")
+		return 0, nil
+	}
+	if err := unassigned.Impl().(*regularFileFD).WithNvidiaFSFD(uc, false, 0, 4096, forbid); err != linuxerr.EOPNOTSUPP {
+		t.Fatalf("unassigned transfer: got %v, want EOPNOTSUPP", err)
+	}
+
+	// Exercise metadata-only policy even if the CI filesystem is not ext4.
+	// Supply the already-open file's own identity so that the device matches.
+	fallback := NvidiaFSBlockDevice{Major: dev.Major, Minor: dev.Minor, Name: "vdc1", FSType: "ext4"}
+	file := unassigned.Impl().(*regularFileFD)
+	file.filesystem().nvidiaFSDevice = &fallback
+	if got := file.dentry().inode.nvidiaFSBlockDevice(); got == nil {
+		t.Fatal("missing fallback file identity")
+	}
+	if err := file.WithNvidiaFSFD(uc, false, 0, 4096, forbid); err != linuxerr.EOPNOTSUPP {
+		t.Fatalf("metadata-only mount supplied a DMA file: %v", err)
+	}
+	file.filesystem().nvidiaFSDevice = nil
+
+	ctx, creds, _, vfsObj, root := mountTestGoferFS(t, lisafs.Statx{}, moptDirectfs, dir, dev)
+	// Directfs imports the test runner's host UID and GID on the mount
+	// and file. Open them as that owner, including in unprivileged CI.
+	creds = auth.NewUserCredentials(auth.KUID(original.Uid), auth.KGID(original.Gid), nil, nil, creds.UserNamespace)
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("data")}
+	open := func(flags uint32) *regularFileFD {
+		fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: flags})
+		if err != nil {
+			t.Fatalf("OpenAt(%#x): %v", flags, err)
+		}
+		t.Cleanup(func() { fd.DecRef(ctx) })
+		return fd.Impl().(*regularFileFD)
+	}
+	reader := open(linux.O_DIRECT | linux.O_RDONLY)
+	writer := open(linux.O_DIRECT | linux.O_WRONLY)
+	buffered := open(linux.O_RDONLY)
+	appender := open(linux.O_DIRECT | linux.O_WRONLY | linux.O_APPEND)
+	statfs, err := vfsObj.StatFSAt(ctx, creds, &pop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hostFS unix.Statfs_t
+	if err := unix.Fstatfs(probe, &hostFS); err != nil {
+		t.Fatal(err)
+	}
+	if hostFS.Type != unix.EXT4_SUPER_MAGIC || dev.Major == 0 {
+		if statfs.Type != linux.V9FS_MAGIC {
+			t.Fatalf("unexpected filesystem identity %#x for unqualified backend", statfs.Type)
+		}
+		err := reader.WithNvidiaFSFD(ctx, false, 0, 4096, forbid)
+		if err != linuxerr.EOPNOTSUPP {
+			t.Fatalf("unqualified filesystem transfer: got %v, want EOPNOTSUPP", err)
+		}
+		t.Skip("positive direct-I/O fixture requires ext4")
+	}
+	if statfs.Type != unix.EXT4_SUPER_MAGIC {
+		t.Fatalf("eligible filesystem type %#x, want ext4", statfs.Type)
+	}
+	sg, err := reader.vfsfd.Stat(ctx, vfs.StatOptions{})
+	if err != nil || sg.DevMajor != dev.Major || sg.DevMinor != dev.Minor {
+		t.Fatalf("stat backing device = %d:%d, %v, want %d:%d", sg.DevMajor, sg.DevMinor, err, dev.Major, dev.Minor)
+	}
+	proc.Reset()
+	if err := vfsObj.GenerateProcMountInfo(ctx, root, &proc); err != nil || !strings.Contains(proc.String(), " - ext4 /dev/"+dev.Name+" rw,data=ordered\n") {
+		t.Fatalf("mountinfo = %q, %v", proc.String(), err)
+	}
+	proc.Reset()
+	if err := vfsObj.GenerateProcMounts(ctx, root, &proc); err != nil || !strings.Contains(proc.String(), "/dev/"+dev.Name+" / ext4 rw,data=ordered 0 0\n") {
+		t.Fatalf("mounts = %q, %v", proc.String(), err)
+	}
+
+	// Replace the path after opening both guest file descriptions. Both
+	// transfer FDs must still address the original file.
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := unix.Mmap(-1, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANONYMOUS|unix.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Munmap(buf)
+	for _, tc := range []struct {
+		fd         *regularFileFD
+		write      bool
+		accessMode int
+	}{
+		{writer, true, unix.O_WRONLY},
+		{reader, false, unix.O_RDONLY},
+	} {
+		err := tc.fd.WithNvidiaFSFD(ctx, tc.write, 0, 4096, func(hostFD int) (int64, error) {
+			var st unix.Stat_t
+			if err := unix.Fstat(hostFD, &st); err != nil {
+				return 0, err
+			}
+			if st.Ino != original.Ino || st.Dev != original.Dev {
+				t.Errorf("transfer reached replacement file: inode %d, want %d", st.Ino, original.Ino)
+			}
+			flags, err := unix.FcntlInt(uintptr(hostFD), unix.F_GETFL, 0)
+			if err != nil {
+				return 0, err
+			}
+			if flags&(unix.O_ACCMODE|unix.O_DIRECT) != tc.accessMode|unix.O_DIRECT {
+				t.Errorf("unexpected host status flags %#x", flags)
+			}
+			if tc.write {
+				buf[0] = 0x75
+				n, err := unix.Pwrite(hostFD, buf, 0)
+				return int64(n), err
+			}
+			buf[0] = 0
+			n, err := unix.Pread(hostFD, buf, 0)
+			if err == nil && (n != len(buf) || buf[0] != 0x75) {
+				t.Errorf("read %d bytes starting with %#x", n, buf[0])
+			}
+			return int64(n), err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	limits.FromContextOrDie(ctx).SetUnchecked(limits.FileSize, limits.Limit{Cur: 4096, Max: 4096})
+	for _, tc := range []struct {
+		fd             *regularFileFD
+		write          bool
+		offset, length int64
+		want           error
+	}{
+		{reader, true, 0, 4096, linuxerr.EBADF},
+		{writer, false, 0, 4096, linuxerr.EBADF},
+		{buffered, false, 0, 4096, linuxerr.EOPNOTSUPP},
+		{appender, true, 0, 4096, linuxerr.EOPNOTSUPP},
+		{writer, true, 0, 8192, linuxerr.EFBIG},
+		{writer, true, 4096, 4096, linuxerr.ErrExceedsFileSizeLimit},
+		{reader, false, -1, 4096, linuxerr.EINVAL},
+	} {
+		err := tc.fd.WithNvidiaFSFD(ctx, tc.write, tc.offset, tc.length, func(int) (int64, error) {
+			t.Error("invalid request reached host file")
+			return 0, nil
+		})
+		if err != tc.want {
+			t.Errorf("write=%t offset=%d length=%d: got %v, want %v", tc.write, tc.offset, tc.length, err, tc.want)
+		}
+	}
 }
 
 func TestRegularFileDirectWriteZeroLength(t *testing.T) {
@@ -810,5 +1065,160 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 	err := fs.CompleteRestore(ctx, vfs.CompleteRestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(), "SetProcSelfFD") {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
+	}
+}
+
+// TestNvidiaFSNFSOpen exercises the per-open directfs file path with a local
+// scratch filesystem. The qualification probe must reject this filesystem.
+// Injecting the private mount identity below tests VFS behavior without
+// issuing an NVIDIA ioctl or requiring an NFS server in ordinary CI.
+func TestNvidiaFSNFSOpen(t *testing.T) {
+	// A FUSE/virtiofs test tree may return a host data descriptor whose
+	// STATX_MNT_ID differs from the directory's. Use Linux shared memory for
+	// this local fixture when available. An actual NFS mount must always pass
+	// the stricter mount identity check.
+	dir, err := os.MkdirTemp("/dev/shm", "gofer-nfs-")
+	if err != nil {
+		dir = t.TempDir()
+	} else {
+		t.Cleanup(func() {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	procFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(procFD)
+	prevProcFD := procSelfFD
+	SetProcSelfFD(procFD)
+	defer SetProcSelfFD(prevProcFD)
+	ctx, base, _, vfsObj, root := mountTestGoferFS(t, lisafs.Statx{}, moptDirectfs, dir)
+	fs := root.Mount().Filesystem().Impl().(*filesystem)
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, dir, 0, unix.STATX_BASIC_STATS|unix.STATX_MNT_ID, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Mask&unix.STATX_MNT_ID == 0 {
+		t.Skip("kernel does not provide mount IDs")
+	}
+	grant := NvidiaFSNFSMount{Major: st.Dev_major, Minor: st.Dev_minor, RootIno: st.Ino, GuestFSUID: st.Uid}
+	if err := fs.configureNvidiaFSNFS(&grant); err != linuxerr.EOPNOTSUPP {
+		t.Fatalf("host filesystem qualification: got %v, want EOPNOTSUPP", err)
+	}
+	fs.nvidiaFSNFS = &grant
+	fs.nvidiaFSNFSMountID = st.Mnt_id
+	wrong := st
+	wrong.Mnt_id++
+	if fs.matchesNvidiaFSNFSMount(&wrong) {
+		t.Fatal("accepted a different mount with identical device and inode")
+	}
+	creds := auth.NewUserCredentials(auth.KUID(st.Uid), auth.KGID(st.Gid), nil, nil, base.UserNamespace)
+	ctx = auth.ContextWithCredentials(ctx, creds)
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("file")}
+	open := func(creds *auth.Credentials, flags uint32) (*vfs.FileDescription, error) {
+		return vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: flags, Mode: 0600})
+	}
+	vf, err := open(creds, linux.O_CREAT|linux.O_EXCL|linux.O_RDWR|linux.O_DIRECT)
+	if linuxerr.Equals(linuxerr.EINVAL, err) || linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+		t.Skipf("test filesystem lacks direct I/O: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vf.DecRef(ctx)
+	data := vf.Impl().(*specialFileFD)
+	other := auth.NewUserCredentials(auth.KUID(st.Uid^1), auth.KGID(st.Gid), nil, nil, base.UserNamespace)
+	if fd, err := open(other, linux.O_RDWR); err != linuxerr.EACCES {
+		if fd != nil {
+			fd.DecRef(ctx)
+		}
+		t.Fatalf("different principal open: got %v, want EACCES", err)
+	}
+	pop.Path = fspath.Parse("denied")
+	if file, err := open(other, linux.O_CREAT|linux.O_RDWR); err != linuxerr.EACCES {
+		if file != nil {
+			file.DecRef(ctx)
+		}
+		t.Fatalf("different principal create: got %v, want EACCES", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "denied")); !os.IsNotExist(err) {
+		t.Fatalf("denied create left a file: %v", err)
+	}
+	pop.Path = fspath.Parse("file")
+	if file, err := open(creds, linux.O_CREAT|linux.O_EXCL|linux.O_RDWR|linux.O_DIRECT); err != linuxerr.EEXIST {
+		if file != nil {
+			file.DecRef(ctx)
+		}
+		t.Fatalf("exclusive create collision: got %v, want EEXIST", err)
+	}
+	blocked := func(int) (int64, error) { t.Fatal("ineligible transfer invoked callback"); return 0, nil }
+	if err := data.WithNvidiaFSFD(auth.ContextWithCredentials(ctx, other), false, 0, 4096, blocked); err != linuxerr.EACCES {
+		t.Fatalf("different caller: got %v", err)
+	}
+	buffered, err := open(creds, linux.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buffered.DecRef(ctx)
+	reader := buffered.Impl().(*specialFileFD)
+	if reader.handle.fd == data.handle.fd {
+		t.Fatal("independent opens use same data handle")
+	}
+	if err := reader.WithNvidiaFSFD(ctx, false, 0, 4096, blocked); err != linuxerr.EOPNOTSUPP {
+		t.Fatalf("buffered transfer: got %v", err)
+	}
+	if err := buffered.SetStatusFlags(ctx, creds, linux.O_DIRECT); err != nil {
+		t.Fatal(err)
+	}
+	if flags, err := unix.FcntlInt(uintptr(reader.handle.fd), unix.F_GETFL, 0); err != nil || flags&unix.O_DIRECT == 0 {
+		t.Fatalf("host direct flag after F_SETFL: %#x, %v", flags, err)
+	}
+	if err := reader.WithNvidiaFSFD(ctx, true, 0, 4096, blocked); err != linuxerr.EBADF {
+		t.Fatalf("write via read-only descriptor: got %v", err)
+	}
+	if err := vf.SetStatusFlags(ctx, creds, linux.O_DIRECT|linux.O_APPEND); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.WithNvidiaFSFD(ctx, true, 0, 4096, blocked); err != linuxerr.EOPNOTSUPP {
+		t.Fatalf("append transfer: got %v", err)
+	}
+	if err := vf.SetStatusFlags(ctx, creds, linux.O_DIRECT); err != nil {
+		t.Fatal(err)
+	}
+	var dataStat unix.Stat_t
+	if err := unix.Fstat(int(data.handle.fd), &dataStat); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "file"), filepath.Join(dir, "old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("different"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	if err := data.WithNvidiaFSFD(ctx, false, 0, 4096, func(actual int) (int64, error) {
+		called = true
+		var st unix.Stat_t
+		if err := unix.Fstat(actual, &st); err != nil {
+			return 0, err
+		}
+		if actual != int(data.handle.fd) || st.Ino != dataStat.Ino || st.Dev != dataStat.Dev {
+			t.Fatal("reopened file during transfer")
+		}
+		return 0, nil
+	}); err != nil || !called {
+		t.Fatalf("authorized transfer: %v, called=%t", err, called)
+	}
+	if err := buffered.SetStatusFlags(ctx, creds, 0); err != nil {
+		t.Fatal(err)
+	}
+	if flags, err := unix.FcntlInt(uintptr(reader.handle.fd), unix.F_GETFL, 0); err != nil || flags&unix.O_DIRECT != 0 {
+		t.Fatalf("host direct flag after clearing F_SETFL: %#x, %v", flags, err)
+	}
+	if err := fs.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err == nil {
+		t.Fatal("checkpoint accepted unsaved authenticated mount")
 	}
 }

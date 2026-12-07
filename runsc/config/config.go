@@ -35,6 +35,50 @@ import (
 	"gvisor.dev/gvisor/runsc/version"
 )
 
+// NvidiaFSMode controls which storage channels nvproxy may expose.
+type NvidiaFSMode int
+
+const (
+	// NvidiaFSDisabled disables the storage proxy.
+	NvidiaFSDisabled NvidiaFSMode = iota
+	// NvidiaFSAssigned allows only channels explicitly assigned in the OCI spec.
+	NvidiaFSAssigned
+)
+
+// Set implements flag.Value. Boolean spellings preserve the original CLI.
+func (m *NvidiaFSMode) Set(s string) error {
+	switch s {
+	case "disabled":
+		*m = NvidiaFSDisabled
+	case "assigned":
+		*m = NvidiaFSAssigned
+	default:
+		enabled, err := strconv.ParseBool(s)
+		if err != nil {
+			return fmt.Errorf("invalid nvidia-fs mode %q (want disabled or assigned)", s)
+		}
+		*m = NvidiaFSDisabled
+		if enabled {
+			*m = NvidiaFSAssigned
+		}
+	}
+	return nil
+}
+
+// IsBoolFlag accepts the existing bare --nvproxy-nvidia-fs shorthand.
+func (*NvidiaFSMode) IsBoolFlag() bool { return true }
+
+// Get implements flag.Getter.
+func (m *NvidiaFSMode) Get() any { return *m }
+
+// String implements flag.Value.
+func (m NvidiaFSMode) String() string {
+	if m == NvidiaFSAssigned {
+		return "assigned"
+	}
+	return "disabled"
+}
+
 // Config holds configuration that is not part of the runtime spec.
 //
 // Follow these steps to add a new flag:
@@ -410,6 +454,15 @@ type Config struct {
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
+	// NVProxyNvidiaFS permits explicitly assigned GPUDirect Storage devices.
+	NVProxyNvidiaFS NvidiaFSMode `flag:"nvproxy-nvidia-fs"`
+
+	// NVProxyNFSMount is the host bind source delegated for NFS/RDMA GDS.
+	NVProxyNFSMount string `flag:"nvproxy-nfs-mount"`
+
+	// NVProxyNFSHostUID identifies the host user with the delegated RPC credential.
+	NVProxyNFSHostUID uint `flag:"nvproxy-nfs-host-uid"`
+
 	// NVProxyDocker is deprecated. Please use nvidia-container-runtime or
 	// `docker run --gpus` directly. For backward compatibility, this has the
 	// effect of injecting nvidia-container-runtime-hook as a prestart hook.
@@ -608,6 +661,14 @@ func (c *Config) Validate() error {
 	if c.Platform == PlatformAuto && paths.any != "" {
 		// A single path cannot apply to every platform that auto may choose.
 		return fmt.Errorf("--platform=%s accepts only --platform_device_path={platform}={path}[,{platform}={path}...], got %q", PlatformAuto, c.PlatformDevicePath)
+	}
+	if c.NVProxyNFSMount != "" || c.NVProxyNFSHostUID != 0 {
+		if !filepath.IsAbs(c.NVProxyNFSMount) || filepath.Clean(c.NVProxyNFSMount) != c.NVProxyNFSMount || c.NVProxyNFSHostUID == 0 || c.NVProxyNFSHostUID >= math.MaxUint32 {
+			return fmt.Errorf("NFS/RDMA requires an absolute, clean --nvproxy-nfs-mount and a nonzero --nvproxy-nfs-host-uid")
+		}
+		if c.NVProxyNvidiaFS != NvidiaFSAssigned || !c.DirectFS || c.Rootless || c.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+			return fmt.Errorf("NFS/RDMA requires rootful --directfs and --nvproxy-nvidia-fs")
+		}
 	}
 	if c.Overlay && c.Overlay2.Enabled() {
 		// Deprecated flag was used together with flag that replaced it.

@@ -274,18 +274,23 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 
 	// As with Linux, writing clears the setuid and setgid bits.
 	if n > 0 {
-		oldMode := d.inode.mode.Load()
-		// If setuid or setgid were set, update d.inode.mode and propagate
-		// changes to the host.
-		if newMode := vfs.ClearSUIDAndSGID(oldMode); newMode != oldMode {
-			if err := d.chmod(ctx, uint16(newMode)); err != nil {
-				return 0, offset, err
-			}
-			d.inode.mode.Store(newMode)
+		if err := d.clearSetIDAfterWrite(ctx); err != nil {
+			return 0, offset, err
 		}
 	}
 
 	return n, offset + n, nil
+}
+
+func (d *dentry) clearSetIDAfterWrite(ctx context.Context) error {
+	oldMode := d.inode.mode.Load()
+	if newMode := vfs.ClearSUIDAndSGID(oldMode); newMode != oldMode {
+		if err := d.chmod(ctx, uint16(newMode)); err != nil {
+			return err
+		}
+		d.inode.mode.Store(newMode)
+	}
+	return nil
 }
 
 func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64, src usermem.IOSequence) error {

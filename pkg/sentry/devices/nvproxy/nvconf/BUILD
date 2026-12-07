@@ -11,6 +11,8 @@ go_library(
         "hostdriver_unsafe.go",
         "hostsettings.go",
         "nvconf.go",
+        "nvfs_nfs.go",
+        "nvfs_volume.go",
         "version.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf",
@@ -29,6 +31,10 @@ go_library(
 go_test(
     name = "nvconf_test",
     size = "small",
-    srcs = ["caps_test.go"],
+    srcs = [
+        "caps_test.go",
+        "nvfs_nfs_test.go",
+        "nvfs_volume_test.go",
+    ],
     embed = [":nvconf"],
 )

@@ -27,6 +27,7 @@ package nvproxy
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -38,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -55,6 +57,15 @@ type Options struct {
 	DriverCaps nvconf.DriverCaps
 
 	HostSettings *nvconf.HostSettings
+
+	// NvidiaFSMinors are the explicitly granted nvidia-fs character devices.
+	NvidiaFSMinors []uint32
+
+	// NvidiaFSHostMajor identifies the host nvidia-fs character driver.
+	NvidiaFSHostMajor uint32
+
+	// NvidiaFSContainerID identifies the container granted the storage device.
+	NvidiaFSContainerID string
 
 	// If UseDevGofer is true, open device files via gofer.
 	UseDevGofer bool
@@ -86,6 +97,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		capsEnabled:            opts.DriverCaps,
 		useDevGofer:            opts.UseDevGofer,
 		procDriverNvidiaParams: opts.HostSettings.ProcDriverNvidiaParams,
+		nvidiaFSSettings:       opts.HostSettings.NvidiaFS,
 		frontendFDs:            make(map[*frontendFD]struct{}),
 		clients:                make(map[nvgpu.Handle]*rootClient),
 	}
@@ -188,6 +200,37 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		}
 	}
 
+	if len(opts.NvidiaFSMinors) != 0 {
+		if opts.HostSettings.NvidiaFS == nil || opts.HostSettings.NvidiaFS.Version != nvconf.NvidiaFSVersion {
+			return nil, fmt.Errorf("nvidia-fs assignment requires host module version %s", nvconf.NvidiaFSVersion)
+		}
+		if opts.NvidiaFSContainerID == "" {
+			return nil, fmt.Errorf("missing nvidia-fs container ID")
+		}
+		nvp.nvidiaFSContainerID = opts.NvidiaFSContainerID
+		if opts.NvidiaFSHostMajor == 0 {
+			return nil, fmt.Errorf("missing nvidia-fs host major")
+		}
+		if opts.DriverCaps&nvconf.CapCompute == 0 {
+			return nil, fmt.Errorf("nvidia-fs requires the compute driver capability")
+		}
+		major, err := vfsObj.GetDynamicCharDevMajor()
+		if err != nil {
+			return nil, fmt.Errorf("allocating device major number for nvidia-fs: %w", err)
+		}
+		for _, minor := range opts.NvidiaFSMinors {
+			if minor >= 16 { // MAX_NVFS_DEVICES in nvfs-core.c.
+				return nil, fmt.Errorf("invalid nvidia-fs minor %d", minor)
+			}
+			dev := &nvidiaFSDevice{nvp: nvp, hostMajor: opts.NvidiaFSHostMajor, minor: minor}
+			if err := vfsObj.RegisterDevice(vfs.CharDevice, major, minor, dev, &vfs.RegisterDeviceOptions{GroupName: "nvidia-fs"}); err != nil {
+				return nil, err
+			}
+		}
+		nvp.devInfo.NvidiaFSDevMajor = major
+		nvp.devInfo.NvidiaFSMinors = slices.Clone(opts.NvidiaFSMinors)
+	}
+
 	return &nvp.devInfo, nil
 }
 
@@ -195,6 +238,12 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 //
 // +stateify savable
 type DeviceInfo struct {
+	// NvidiaFSDevMajor is nonzero when nvidia-fs devices are registered.
+	NvidiaFSDevMajor uint32
+
+	// NvidiaFSMinors contains the registered device minors.
+	NvidiaFSMinors []uint32
+
 	// CapsDevMajor is nvidia-caps' device major number. If CapsDevMajor is 0,
 	// nvidia-caps is not enabled.
 	CapsDevMajor uint32
@@ -242,8 +291,16 @@ type nvproxy struct {
 	capsEnabled            nvconf.DriverCaps
 	useDevGofer            bool
 	procDriverNvidiaParams string
+	nvidiaFSSettings       *nvconf.NvidiaFSSettings `state:"nosave"`
 	devInfo                DeviceInfo
 	regularDevs            [nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1]*frontendDevice
+
+	nvidiaFSContainerID string
+
+	// nvidiaFSOwner is the only application mm allowed to submit GPU ioctls
+	// when GPUDirect Storage is enabled. NVIDIA resolves persistent P2P GPU
+	// virtual addresses by host process ID, shared by all tasks in the sentry.
+	nvidiaFSOwner *mm.MemoryManager `state:"nosave"` // protected by fdsMu
 
 	fdsMu       fdsMutex `state:"nosave"`
 	frontendFDs map[*frontendFD]struct{}

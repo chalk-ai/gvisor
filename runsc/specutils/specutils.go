@@ -253,22 +253,27 @@ func absPath(base, rel string) string {
 // encoded as JSON. It can be passed around between processes to ensure they
 // all see the same spec as the caller.
 func CopySpec(spec *specs.Spec) (*os.File, error) {
-	data, err := json.Marshal(spec)
+	return SealedJSONFile("config.json", spec)
+}
+
+// SealedJSONFile encodes v into an immutable file with its offset at zero.
+func SealedJSONFile(name string, v any) (*os.File, error) {
+	data, err := json.Marshal(v)
 	if err != nil {
-		return nil, fmt.Errorf("cannot encode spec: %w", err)
+		return nil, fmt.Errorf("encoding %s: %w", name, err)
 	}
-	fd, err := unix.MemfdCreate("config.json", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	fd, err := unix.MemfdCreate(name, unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create memfd: %w", err)
 	}
-	f := os.NewFile(uintptr(fd), "config.json")
+	f := os.NewFile(uintptr(fd), name)
 	if _, err := f.WriteAt(data, 0); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("cannot write spec copy: %w", err)
+		return nil, fmt.Errorf("writing %s: %w", name, err)
 	}
 	if _, err := unix.FcntlInt(f.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SEAL|unix.F_SEAL_SHRINK|unix.F_SEAL_GROW|unix.F_SEAL_WRITE); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("cannot seal spec copy: %w", err)
+		return nil, fmt.Errorf("sealing %s: %w", name, err)
 	}
 	return f, nil
 }

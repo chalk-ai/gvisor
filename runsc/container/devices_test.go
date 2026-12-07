@@ -99,9 +99,10 @@ func TestSpecDeviceFilter(t *testing.T) {
 	}
 	nvidiactl := char("/dev/nvidiactl")
 	for _, tc := range []struct {
-		name   string
-		policy config.CharacterDevicePolicy
-		rdma   bool
+		name     string
+		policy   config.CharacterDevicePolicy
+		rdma     bool
+		nvidiaFS bool
 		// hooks is true if the spec has a CreateContainer hook.
 		hooks bool
 		// otherHooks is true if the spec has hooks other than
@@ -121,6 +122,9 @@ func TestSpecDeviceFilter(t *testing.T) {
 		{name: "CreateContainerHook", hooks: true, dev: specs.LinuxDevice{Path: "/dev/sda", Type: "b"}, want: true},
 		// Only CreateContainer hooks run in the gofer.
 		{name: "OtherHooks", otherHooks: true, dev: specs.LinuxDevice{Path: "/dev/sda", Type: "b"}},
+		{name: "StorageDisabled", listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia-fs0")},
+		{name: "StorageAssigned", nvidiaFS: true, listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia-fs0"), want: true},
+		{name: "StorageAlias", nvidiaFS: true, listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia-fs00")},
 		{name: "NVProxyGPU", listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia0"), want: true},
 		// The gofer does not mount capability and IMEX channel devices for
 		// the dev gofer, so nvproxy cannot open them.
@@ -137,6 +141,9 @@ func TestSpecDeviceFilter(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := testutil.TestConfig(t)
 			conf.CharacterDevicePolicy = tc.policy
+			if tc.nvidiaFS {
+				conf.NVProxyNvidiaFS = config.NvidiaFSAssigned
+			}
 			conf.RDMAProxy = tc.rdma
 			spec := &specs.Spec{Linux: &specs.Linux{Devices: append(slices.Clone(tc.listed), tc.dev)}}
 			if tc.hooks {

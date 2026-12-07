@@ -511,6 +511,9 @@ type containerMounter struct {
 	// upper layer changes.
 	rootfsUpperTarFD *fd.FD
 
+	// nvidiaFS is scoped to the container that explicitly assigned the channels.
+	nvidiaFS *nvconf.NvidiaFSSettings
+
 	// conf is the container's configuration.
 	conf *config.Config
 
@@ -521,8 +524,13 @@ type containerMounter struct {
 
 // +checklocks:l.mu
 func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
+	var fsSettings *nvconf.NvidiaFSSettings
+	if info == &l.root && info.nvidiaHostSettings != nil {
+		fsSettings = info.nvidiaHostSettings.NvidiaFS
+	}
 	return &containerMounter{
 		l:                 l,
+		nvidiaFS:          fsSettings,
 		root:              info.spec.Root,
 		mounts:            compileMounts(info.spec, info.conf),
 		goferFDs:          fdDispenser{fds: info.goferFDs},
@@ -1134,7 +1142,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	if err := c.checkHostFSAccess(need, "mount", submount.mount.Destination); err != nil {
 		return nil, err
 	}
-	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs, c.nvidiaFS)
 	if err != nil {
 		return nil, fmt.Errorf("mountOptions failed: %w", err)
 	}
@@ -1200,7 +1208,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 
 // getMountNameAndOptions retrieves the fsName, opts, and useOverlay values
 // used for mounts.
-func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot) (string, *vfs.MountOptions, error) {
+func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot, nvidiaFS *nvconf.NvidiaFSSettings) (string, *vfs.MountOptions, error) {
 	fsName := m.mount.Type
 	var (
 		mopts        = m.mount.Options
@@ -1231,6 +1239,18 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		sysData := &sys.InternalData{
 			EnableTPUProxyPaths: specutils.TPUProxyEnabled(spec, conf),
 			RDMASysfs:           rdmaSysfs,
+		}
+		if nvidiaFS != nil {
+			seen := make(map[string]bool)
+			for _, v := range nvidiaFS.Volumes {
+				if !seen[v.Name] {
+					sysData.NvidiaFSVolumes = append(sysData.NvidiaFSVolumes, v)
+					seen[v.Name] = true
+				}
+			}
+			sort.Slice(sysData.NvidiaFSVolumes, func(i, j int) bool {
+				return sysData.NvidiaFSVolumes[i].Name < sysData.NvidiaFSVolumes[j].Name
+			})
 		}
 		if len(productName) > 0 {
 			sysData.ProductName = productName
@@ -1283,12 +1303,25 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 			return "", nil, err
 		}
 		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.goferMountConf)...)
-		internalData = gofer.InternalFilesystemOptions{
+		goferOpts := gofer.InternalFilesystemOptions{
 			UniqueID: checkpoint.ResourceID{
 				ContainerName: containerName,
 				Path:          m.mount.Destination,
 			},
 		}
+		if nvidiaFS != nil && !m.goferMountConf.ShouldUseOverlayfs() {
+			if nfs := nvidiaFS.NFS; nfs != nil && nfs.Source == m.mount.Source {
+				goferOpts.NvidiaFSNFS = &gofer.NvidiaFSNFSMount{
+					Major: nfs.Major, Minor: nfs.Minor, RootIno: nfs.RootIno, GuestFSUID: nfs.GuestFSUID,
+				}
+			}
+			if v, ok := nvidiaFS.Volumes[m.mount.Source]; ok {
+				goferOpts.NvidiaFSDevices = []gofer.NvidiaFSBlockDevice{{
+					Major: v.Major, Minor: v.Minor, Name: v.Name, FSType: v.Filesystem, DirectIO: v.Virtio == nil,
+				}}
+			}
+		}
+		internalData = goferOpts
 
 	case cgroupfs.Name:
 		var err error
@@ -1806,7 +1839,7 @@ func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Sp
 	// Mount the master using the options from the hint (mount annotations).
 	origOpts := mntInfo.mount.Options
 	mntInfo.mount.Options = mntInfo.hint.Mount.Options
-	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs, c.nvidiaFS)
 	mntInfo.mount.Options = origOpts
 	if err != nil {
 		return nil, err
@@ -2117,7 +2150,13 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		}
 	} else if nvInfo := info.nvproxyDevInfo; nvInfo != nil {
 		var nvMajor uint32
+		_, isNvidiaFS := specutils.NvidiaFSMinor(devSpec.Path)
 		switch {
+		case isNvidiaFS:
+			if !slices.Contains(nvInfo.NvidiaFSMinors, minor) || !specutils.IsRootContainer(info.spec) {
+				return fmt.Errorf("nvidia-fs channel %d is not assigned to this container", minor)
+			}
+			nvMajor = nvInfo.NvidiaFSDevMajor
 		case devSpec.Path == "/dev/nvidia-uvm" || devSpec.Path == "/dev/nvidia-uvm-tools":
 			nvMajor = nvInfo.UVMDevMajor
 		case strings.HasPrefix(devSpec.Path, "/dev/nvidia-caps/"):
@@ -2134,6 +2173,10 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 }
 
 func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, nvidiaDriverVersion nvconf.DriverVersion) error {
+	fsMajor, fsMinors, err := specutils.NvidiaFSAssignment(info.spec, info.conf)
+	if err != nil {
+		return err
+	}
 	if !specutils.NVProxyEnabled(info.spec, info.conf) {
 		return nil
 	}
@@ -2142,6 +2185,9 @@ func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, 
 		return fmt.Errorf("NVIDIA driver capabilities: %w", err)
 	}
 	devInfo, err := nvproxy.Register(vfsObj, &nvproxy.Options{
+		NvidiaFSContainerID:    info.cid,
+		NvidiaFSHostMajor:      fsMajor,
+		NvidiaFSMinors:         fsMinors,
 		DriverVersion:          nvidiaDriverVersion,
 		DriverCaps:             driverCaps,
 		AllowUnsupportedDriver: info.conf.NVProxyAllowUnsupportedDriver,
