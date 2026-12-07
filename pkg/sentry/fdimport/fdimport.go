@@ -16,6 +16,7 @@
 package fdimport
 
 import (
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"slices"
@@ -41,6 +42,68 @@ type ImportOptions struct {
 	SupportTTYs bool
 }
 
+// readNFSExperimentGrant verifies a sealed, host-provisioned grant for one
+// exact pre-opened Kerberos file. The runtime transports both descriptors;
+// no guest syscall can introduce a grant into this import path.
+func readNFSExperimentGrant(fds map[int]*fd.FD, guestUID auth.KUID) (bool, error) {
+	const dataSlot, grantSlot = 198, 197
+	marker := fds[grantSlot]
+	if marker == nil {
+		return false, nil
+	}
+	data := fds[dataSlot]
+	if data == nil {
+		return false, fmt.Errorf("NFS experiment requires data and grant descriptors")
+	}
+	seals, err := unix.FcntlInt(uintptr(marker.FD()), unix.F_GET_SEALS, 0)
+	const required = unix.F_SEAL_SEAL | unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK
+	if err != nil || seals&required != required {
+		return false, fmt.Errorf("invalid NFS experiment grant seals")
+	}
+	var m, st unix.Stat_t
+	if err := unix.Fstat(marker.FD(), &m); err != nil {
+		return false, err
+	}
+	if m.Mode&unix.S_IFMT != unix.S_IFREG || m.Size != 56 {
+		return false, fmt.Errorf("invalid NFS experiment grant size")
+	}
+	var b [56]byte
+	if n, err := unix.Pread(marker.FD(), b[:], 0); err != nil || n != len(b) || string(b[:8]) != "GDSKR5V1" {
+		return false, fmt.Errorf("invalid NFS experiment grant")
+	}
+	if err := unix.Fstat(data.FD(), &st); err != nil {
+		return false, err
+	}
+	var sx unix.Statx_t
+	if err := unix.Statx(data.FD(), "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &sx); err != nil {
+		return false, err
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(data.FD(), &fs); err != nil {
+		return false, err
+	}
+	flags, err := unix.FcntlInt(uintptr(data.FD()), unix.F_GETFL, 0)
+	if err != nil {
+		return false, err
+	}
+	want := []uint64{st.Dev, st.Ino, sx.Mnt_id, uint64(guestUID), 1 << 20, uint64(st.Uid)}
+	for idx, value := range want {
+		if binary.LittleEndian.Uint64(b[8*(idx+1):]) != value {
+			return false, fmt.Errorf("NFS experiment grant does not identify the file or recipient")
+		}
+	}
+	if fs.Type != unix.NFS_SUPER_MAGIC || sx.Mask&unix.STATX_MNT_ID == 0 ||
+		st.Mode&(unix.S_IFMT|07777) != unix.S_IFREG|0600 || st.Nlink != 1 || st.Size != 1<<20 ||
+		flags&(unix.O_DIRECT|unix.O_APPEND|unix.O_ACCMODE) != unix.O_DIRECT|unix.O_RDWR {
+		return false, fmt.Errorf("invalid NFS experiment scratch file")
+	}
+	delete(fds, grantSlot)
+	if err := marker.Close(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Import imports a map of FDs into the given FDTable. If console is true,
 // sets up TTY for sentry stdin, stdout, and stderr FDs. Used FDs are either
 // closed or released. It's safe for the caller to close any remaining files
@@ -51,6 +114,10 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 		return nil, fmt.Errorf("cannot find kernel from context")
 	}
 	mnt := k.HostMount()
+	nfsGrant, err := readNFSExperimentGrant(fds, opts.UID)
+	if err != nil {
+		return nil, err
+	}
 
 	// Collect host fds and flags. Do this before importing any fds because
 	// multiple fds may refer to the same file, and importing fds may
@@ -70,8 +137,9 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 	for _, appFD := range slices.Sorted(maps.Keys(fds)) {
 		hostFD := fds[appFD]
 		fdOpts := host.NewFDOptions{
-			Savable:    true,
-			Restorable: opts.Restorable,
+			Savable:       true,
+			NFSExperiment: nfsGrant && appFD == 198,
+			Restorable:    opts.Restorable,
 		}
 		if opts.UID != auth.NoID || opts.GID != auth.NoID {
 			fdOpts.VirtualOwner = true
