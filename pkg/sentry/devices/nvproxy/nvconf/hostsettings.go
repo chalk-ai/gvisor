@@ -36,6 +36,8 @@ type NvidiaFSSettings struct {
 	Bridges      string
 	PeerDistance string
 	Volumes      map[string]NvidiaFSVolume
+	// NFS describes the single NFS bind source delegated to this sandbox.
+	NFS *NvidiaFSNFS
 }
 
 // HostSettings contains properties of the host Nvidia driver that must be

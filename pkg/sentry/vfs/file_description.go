@@ -326,17 +326,29 @@ func (fd *FileDescription) SetStatusFlags(ctx context.Context, creds *auth.Crede
 	const settableFlags = linux.O_APPEND | linux.O_ASYNC | linux.O_DIRECT | linux.O_NOATIME | linux.O_NONBLOCK
 	fd.flagsMu.Lock()
 	defer fd.flagsMu.Unlock()
-	if fd.asyncHandler != nil {
-		// Use fd.statusFlags instead of oldFlags, which may have become outdated,
-		// to avoid double registering/unregistering.
-		if fd.statusFlags.RacyLoad()&linux.O_ASYNC == 0 && flags&linux.O_ASYNC != 0 {
-			if err := fd.impl.RegisterFileAsyncHandler(fd); err != nil {
-				return err
-			}
-		} else if fd.statusFlags.RacyLoad()&linux.O_ASYNC != 0 && flags&linux.O_ASYNC == 0 {
-			fd.impl.UnregisterFileAsyncHandler(fd)
+	current := fd.statusFlags.RacyLoad()
+	enableAsync := fd.asyncHandler != nil && current&linux.O_ASYNC == 0 && flags&linux.O_ASYNC != 0
+	if enableAsync {
+		if err := fd.impl.RegisterFileAsyncHandler(fd); err != nil {
+			return err
 		}
 	}
+	if (current^flags)&linux.O_DIRECT != 0 {
+		// A per-open backing file may implement direct I/O in its host file
+		// description. Update it before publishing the new guest status flags.
+		if setter, ok := fd.impl.(interface{ SetDirectIO(bool) error }); ok {
+			if err := setter.SetDirectIO(flags&linux.O_DIRECT != 0); err != nil {
+				if enableAsync {
+					fd.impl.UnregisterFileAsyncHandler(fd)
+				}
+				return err
+			}
+		}
+	}
+	if fd.asyncHandler != nil && current&linux.O_ASYNC != 0 && flags&linux.O_ASYNC == 0 {
+		fd.impl.UnregisterFileAsyncHandler(fd)
+	}
+
 	fd.statusFlags.Store((oldFlags &^ settableFlags) | (flags & settableFlags))
 	return nil
 }

@@ -25,6 +25,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/runsc/config"
 )
 
 // OpenNvidiaFSNode pins the host inode named by a validated assignment. It
@@ -83,7 +84,7 @@ func OpenNvidiaFSChannel(spec *specs.Spec, channel uint32) (*os.File, error) {
 
 // CollectNvidiaFSSettings snapshots metadata while an assigned channel is
 // open. Only explicitly bound volumes can qualify for direct I/O.
-func CollectNvidiaFSSettings(spec *specs.Spec, directFS bool, mounts []GoferMountConf) (*nvconf.NvidiaFSSettings, error) {
+func CollectNvidiaFSSettings(spec *specs.Spec, conf *config.Config, mounts []GoferMountConf) (*nvconf.NvidiaFSSettings, error) {
 	cfg := &nvconf.NvidiaFSSettings{Volumes: make(map[string]nvconf.NvidiaFSVolume)}
 	version, err := os.ReadFile("/sys/module/nvidia_fs/version")
 	if err != nil {
@@ -99,8 +100,8 @@ func CollectNvidiaFSSettings(spec *specs.Spec, directFS bool, mounts []GoferMoun
 		return nil, err
 	}
 	cfg.Modules = string(modules)
-	if directFS {
-		if err := collectNvidiaFSVolumes(spec, mounts, cfg); err != nil {
+	if conf.DirectFS {
+		if err := collectNvidiaFSVolumes(spec, mounts, cfg, conf); err != nil {
 			return nil, err
 		}
 	}
@@ -141,7 +142,7 @@ func CollectNvidiaFSSettings(spec *specs.Spec, directFS bool, mounts []GoferMoun
 	return cfg, nil
 }
 
-func collectNvidiaFSVolumes(spec *specs.Spec, mounts []GoferMountConf, cfg *nvconf.NvidiaFSSettings) error {
+func collectNvidiaFSVolumes(spec *specs.Spec, mounts []GoferMountConf, cfg *nvconf.NvidiaFSSettings, conf *config.Config) error {
 	idx := 1 // The first entry describes the rootfs.
 	for _, m := range spec.Mounts {
 		if !HasMountConfig(m) {
@@ -155,6 +156,20 @@ func collectNvidiaFSVolumes(spec *specs.Spec, mounts []GoferMountConf, cfg *nvco
 		if !IsGoferMount(m) || mc.ShouldUseOverlayfs() || !mc.ShouldUseLisafs() {
 			continue
 		}
+		if m.Source == conf.NVProxyNFSMount && conf.NVProxyNFSMount != "" {
+			if cfg.NFS != nil {
+				return fmt.Errorf("multiple OCI binds for --nvproxy-nfs-mount %q", m.Source)
+			}
+			if err := checkNFSWorkerUID(conf.NVProxyNFSHostUID); err != nil {
+				return err
+			}
+			nfs, err := nvconf.DiscoverNvidiaFSNFS(m.Source, cfg.Modules, 0)
+			if err != nil {
+				return fmt.Errorf("checking NFS/RDMA at %q: %w", m.Source, err)
+			}
+			cfg.NFS = nfs
+			continue
+		}
 		v, err := nvconf.DiscoverNvidiaFSVolume(m.Source, cfg.Modules)
 		if err != nil {
 			return fmt.Errorf("checking nvidia-fs storage at %q: %w", m.Source, err)
@@ -163,7 +178,42 @@ func collectNvidiaFSVolumes(spec *specs.Spec, mounts []GoferMountConf, cfg *nvco
 			cfg.Volumes[m.Source] = *v
 		}
 	}
+	if conf.NVProxyNFSMount != "" && cfg.NFS == nil {
+		return fmt.Errorf("--nvproxy-nfs-mount %q must be an explicit direct bind mount", conf.NVProxyNFSMount)
+	}
 	return nil
+}
+
+// checkNFSWorkerUID runs in the Sentry user namespace, before the chroot.
+// The runtime delegates the worker's Kerberos identity for one mount. Check
+// the kernel's actual UID map and filesystem UID independently of the OCI spec.
+func checkNFSWorkerUID(hostUID uint) error {
+	uidMap, err := os.ReadFile("/proc/self/uid_map")
+	if err != nil {
+		return err
+	}
+	status, err := os.ReadFile("/proc/thread-self/status")
+	if err != nil {
+		return err
+	}
+	if !nfsWorkerUIDMatches(string(uidMap), string(status), hostUID) {
+		return fmt.Errorf("NFS/RDMA requires filesystem UID 0 and a single user namespace mapping of UID 0 to host UID %d", hostUID)
+	}
+	return nil
+}
+
+func nfsWorkerUIDMatches(uidMap, status string, hostUID uint) bool {
+	fields := strings.Fields(uidMap)
+	if hostUID == 0 || len(fields) != 3 || fields[0] != "0" || fields[1] != strconv.FormatUint(uint64(hostUID), 10) || fields[2] != "1" {
+		return false
+	}
+	for line := range strings.SplitSeq(status, "\n") {
+		if values, ok := strings.CutPrefix(line, "Uid:"); ok {
+			ids := strings.Fields(values)
+			return len(ids) == 4 && ids[3] == "0"
+		}
+	}
+	return false
 }
 
 func nvidiaFSGPUAddresses(spec *specs.Spec) (map[string]bool, error) {

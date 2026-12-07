@@ -1201,7 +1201,12 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 	var err error
 	switch d.inode.fileType() {
 	case linux.S_IFREG:
-		if !d.inode.fs.opts.regularFilesUseSpecialFileFD {
+		if d.inode.fs.nvidiaFSNFS != nil {
+			vfd, err = d.openNvidiaFSNFS(ctx, mnt, opts, rp.Credentials())
+			if err != nil {
+				return nil, err
+			}
+		} else if !d.inode.fs.opts.regularFilesUseSpecialFileFD {
 			// Exec opens need a readable handle even without read permission;
 			// the sentry must read the executable to load it.
 			needReadHandle := ats.MayRead() || opts.FileExec
@@ -1413,13 +1418,17 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 		kgid = auth.KGID(d.inode.gid.Load())
 	}
 
-	child, h, err := d.openCreate(ctx, name, opts.Flags&linux.O_ACCMODE, opts.Mode, creds.FilesystemKUID, kgid, true /* createDentry */)
+	hostFlags := opts.Flags & linux.O_ACCMODE
+	if d.inode.fs.nvidiaFSNFS != nil {
+		hostFlags |= opts.Flags & (linux.O_DIRECT | linux.O_SYNC | linux.O_DSYNC | linux.O_NOATIME)
+	}
+	child, h, err := d.openCreate(ctx, name, hostFlags, opts.Mode, creds.FilesystemKUID, kgid, true /* createDentry */)
 	if err != nil {
 		return nil, false, err
 	}
 
 	// Incorporate the fid that was opened by lcreate.
-	useRegularFileFD := child.inode.fileType() == linux.S_IFREG && !d.inode.fs.opts.regularFilesUseSpecialFileFD
+	useRegularFileFD := child.inode.fileType() == linux.S_IFREG && !d.inode.fs.opts.regularFilesUseSpecialFileFD && d.inode.fs.nvidiaFSNFS == nil
 	if useRegularFileFD {
 		var readable, writable bool
 		child.inode.handleMu.Lock()
@@ -1872,6 +1881,7 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 		return linux.Statfs{}, err
 	}
 	nvidiaFSDevice := d.inode.nvidiaFSBlockDevice()
+	nfs := fs.nvidiaFSNFS != nil && !d.inode.isSynthetic()
 	// If d is synthetic, invoke statfs on the first ancestor of d that isn't.
 	for d.inode.isSynthetic() {
 		d = d.parent.Load()
@@ -1886,8 +1896,11 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 	// This is primarily for distinguishing a gofer file system in
 	// tests. Testing is important, so instead of defining
 	// something completely random, use a standard value.
+
 	statfs.Type = linux.V9FS_MAGIC
-	if nvidiaFSDevice != nil {
+	if nfs {
+		statfs.Type = unix.NFS_SUPER_MAGIC
+	} else if nvidiaFSDevice != nil {
 		statfs.Type = unix.EXT4_SUPER_MAGIC
 	}
 	return statfs, nil

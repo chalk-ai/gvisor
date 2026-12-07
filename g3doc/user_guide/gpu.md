@@ -26,8 +26,8 @@ needs CUDA and `libcufile`.
 cuFile maps shadow pages from an `nvidia-fs` channel and registers them
 with a GPU allocation. For a synchronous read or write, nvproxy translates
 the guest mapping and file descriptor. The host storage driver uses
-NVIDIA's peer DMA callbacks to transfer data between the NVMe device and
-GPU memory. The application opens an ordinary file on the assigned mount.
+NVIDIA's peer DMA callbacks to transfer data between GPU memory and the
+NVMe controller or RDMA network adapter. The application opens an ordinary file on the assigned mount.
 See the [NVIDIA GDS architecture](https://docs.nvidia.com/gpudirect-storage/overview-guide/software-architecture.html)
 and the [nvidia-fs 2.31.5 ioctl definitions](https://github.com/NVIDIA/gds-nvidia-fs/blob/v2.31.5/src/nvfs-core.h).
 
@@ -44,16 +44,40 @@ starting at zero. Assign a consecutive range beginning with
 `/proc/driver/nvidia-fs/devcount`). The channels are independent of the
 number of GPUs. Ordinary CUDA sandboxes can keep their existing settings.
 
-For file transfers, bind a directory on an ext4 filesystem directly backed
+For local file transfers, bind a directory on an ext4 filesystem directly backed
 by a local PCI NVMe namespace or partition whose driver has registered its
 DMA callbacks with `nvidia-fs`. The filesystem must use `data=ordered` and
 the namespace must report `device_is_integrity_capable=0`. Use
 `--directfs --file-access-mounts=shared --inode-numbers=passthrough` and
 open a regular file with `O_DIRECT`. The runtime verifies the mounted
 device and driver and projects its block identity into guest sysfs and
-mountinfo. RAID, device-mapper volumes, root overlays, network storage and
+mountinfo. RAID, device-mapper volumes, root overlays and
 unqualified files are outside the initial transfer path. Buffer registration
 can be used independently of storage qualification.
+
+For NFS, mount an export on the host with NFSv4.1, `proto=rdma,sec=krb5`
+and bind the workload's directory into the root container. The host needs
+a GDS-capable `rpcrdma` registered with `nvidia-fs`. Use a single RDMA
+transport without pNFS layouts. The sandbox can use `--network=none`.
+
+For example, to delegate `/mnt/client/work` to a service with host UID 20001:
+
+* Give that UID a Kerberos credential for the export on the host. Check that
+  the user can create and access files in the delegated directory.
+* Set `--nvproxy-nvidia-fs --directfs --file-access-mounts=shared`,
+  `--nvproxy-nfs-mount=/mnt/client/work` and `--nvproxy-nfs-host-uid=20001`.
+  Use the same source in an OCI bind mount, such as one mounted at `/data`.
+* Use a rootful runtime with an OCI user namespace. Map namespace UID 0 to
+  host UID 20001 with size 1, and map its group to the appropriate host group.
+  Run the application as UID 0 in this namespace. The runtime checks the
+  worker's filesystem UID and actual kernel UID map before accepting the mount.
+* Open or create an ordinary file under `/data` with `O_DIRECT`. The NFS
+  client authorizes the open under the service credential. gVisor retains the
+  resulting host file description for CPU and GPU I/O until the guest closes
+  it. Both the server's permissions and the guest's file access mode apply.
+
+This mode delegates one service identity to one directory. Use a separate
+sandbox and host service UID for an independently authorized workload.
 
 The proxy implements the MAP, scalar synchronous READ and WRITE operations
 and the v2.31.5 REMOVE behavior. Use 4 KiB-aligned offsets and transfer
@@ -102,14 +126,18 @@ NVMe disks belonged to a RAID5 array that native cuFile rejected at file
 registration. The local NVMe transfer path still needs an end-to-end run on
 a qualifying volume.
 
-A separate [NFS/RDMA test revision](https://github.com/chalk-ai/gvisor/tree/b151f73976f25e0ab31ab76704b7df77ac4e90aa/test/gpu/nvidia_fs/nfs_rdma)
-exercised the same scalar I/O implementation by giving the sandbox one file
-already opened under a Kerberos identity. The sandbox used `--network=none`
-and stock cuFile. The CPU verified a 1 MiB GPU write, then the GPU verified
-a different 1 MiB CPU write. The host counted one nvidia-fs WRITE and one
-READ with zero errors. Repeating the run without the file grant produced
-zero storage operations. The linked revision preserves the single-file
-launcher and probe for reproducing that experiment.
+On a Kerberos-authenticated NFS/RDMA export, native Linux and the sandbox
+both ran the same cuFile probe. Each created a private file with `O_DIRECT`.
+The CPU verified the GPU's 1 MiB write, then the GPU read and verified a
+different 1 MiB CPU-written pattern. Each run added one successful read and
+one successful write to the host's `nvidia-fs` counters. Host I/O errors
+stayed at zero. The sandbox used systrap, seccomp and `--network=none`;
+the host NFS client used the ConnectX adapter. This was a same-node,
+RAM-backed test of the data path. It did not measure remote storage performance.
+
+With the NFS mount delegation omitted, the guest could open an existing
+file but cuFile rejected registration and the host recorded zero storage
+operations. A mismatched host service UID failed the worker identity check.
 
 ## Environments
 

@@ -138,7 +138,7 @@ func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter
 		hooks:       spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0,
 		passthrough: conf.CharacterDevicePolicy.AllowsPassthrough(),
 		nvproxy:     specutils.NVProxyEnabled(spec, conf),
-		nvidiaFS:    conf.NVProxyNvidiaFS,
+		nvidiaFS:    conf.NVProxyNvidiaFS == config.NvidiaFSAssigned,
 		tpuproxy:    specutils.TPUProxyEnabled(spec, conf),
 		rdmaproxy:   specutils.RDMAEnabled(spec, conf),
 	}

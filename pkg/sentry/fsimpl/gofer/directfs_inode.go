@@ -139,10 +139,14 @@ type directfsInode struct {
 // newDirectfsDentry takes ownership of controlFD
 func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 	var stat unix.Statx_t
-	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
+	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME|fs.nvidiaFSNFSStatMask(), &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
 		_ = unix.Close(controlFD)
 		return nil, err
+	}
+	if !fs.matchesNvidiaFSNFSMount(&stat) {
+		_ = unix.Close(controlFD)
+		return nil, unix.EXDEV
 	}
 	if err := checkSupportedFileType(uint32(stat.Mode)); err != nil {
 		log.Warningf("checkSupportedFileType() failed for controlFD %d with mode %#o: %v", controlFD, stat.Mode, err)
@@ -788,6 +792,24 @@ func (i *directfsInode) openCreate(name string, accessFlags uint32, mode linux.F
 		return nil, noHandle, err
 	}
 
+	if createDentry && i.fs.nvidiaFSNFS != nil {
+		// The server created this file under the delegated RPC credential.
+		// Derive its metadata from the very file returned by O_EXCL, even if
+		// another client renames it concurrently. Preserve server-assigned
+		// ownership and group inheritance. If the server fails after creating
+		// the file, unlinking by name could delete a concurrent replacement.
+		controlFD, err := tryOpen(func(flags int) (int, error) { return reopenFD(childHandleFD, flags) })
+		if err != nil {
+			_ = unix.Close(childHandleFD)
+			return nil, noHandle, err
+		}
+		child, err := i.fs.newDirectfsDentry(controlFD)
+		if err != nil {
+			_ = unix.Close(childHandleFD)
+			return nil, noHandle, err
+		}
+		return child, handle{fd: int32(childHandleFD)}, nil
+	}
 	child, err := i.getCreatedChild(name, uid, gid, false /* isDir */, createDentry, d)
 	if err != nil {
 		_ = unix.Close(childHandleFD)
@@ -932,7 +954,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 		var stat unix.Statx_t
 		// Lock metadata *before* getting attributes for d.
 		d.inode.metadataMu.Lock()
-		err := unix.Statx(parent.controlFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
+		err := unix.Statx(parent.controlFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME|start.fs.nvidiaFSNFSStatMask(), &stat) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
 		if err != nil && err != unix.ENOENT {
 			d.inode.metadataMu.Unlock()
 			return err
@@ -940,7 +962,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 		found := err == nil
 
 		// Note that synthetic dentries will always fail this comparison check.
-		if !found ||
+		if !found || !start.fs.matchesNvidiaFSNFSMount(&stat) ||
 			d.inode.inoKey != inoKeyFromUnixStatx(&stat) ||
 			uint32(stat.Mode)&unix.S_IFMT != d.inode.fileType() {
 			d.inode.metadataMu.Unlock()

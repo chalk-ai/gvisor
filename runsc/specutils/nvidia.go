@@ -81,7 +81,7 @@ func NvidiaFSAssignment(spec *specs.Spec, conf *config.Config) (uint32, []uint32
 		if !ok || (dev.Type != "c" && dev.Type != "u") || int64(minor) != dev.Minor || dev.Major <= 0 || dev.Major > 0xfff {
 			return 0, nil, fmt.Errorf("invalid nvidia-fs device assignment %q (%s %d:%d)", dev.Path, dev.Type, dev.Major, dev.Minor)
 		}
-		if !conf.NVProxyNvidiaFS || !NVProxyEnabled(spec, conf) {
+		if conf.NVProxyNvidiaFS != config.NvidiaFSAssigned || !NVProxyEnabled(spec, conf) {
 			return 0, nil, fmt.Errorf("%s requires nvproxy and --nvproxy-nvidia-fs", dev.Path)
 		}
 		if !IsRootContainer(spec) {

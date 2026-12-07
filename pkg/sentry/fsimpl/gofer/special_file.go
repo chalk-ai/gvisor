@@ -51,12 +51,14 @@ type specialFileFD struct {
 	// be held by the caller, e.g. vfs.FileDescriptionImpl implementations.
 	releaseMu sync.RWMutex `state:"nosave"`
 
+	// nvidiaFSFlagsMu excludes host O_DIRECT transitions during a GPU transfer.
+	nvidiaFSFlagsMu sync.RWMutex `state:"nosave"`
+
 	// handle is used for file I/O. handle is immutable.
 	handle handle `state:"nosave"`
 
 	// isRegularFile is true if this FD represents a regular file which is only
-	// possible when filesystemOptions.regularFilesUseSpecialFileFD is in
-	// effect. isRegularFile is immutable.
+	// possible for per-open host handles. isRegularFile is immutable.
 	isRegularFile bool
 
 	// seekable is true if this file description represents a file for which
@@ -360,15 +362,9 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	// handleReadWriter always writes to the remote file. So O_DIRECT is
 	// effectively always set. Invalidate pages in d.inode.mappings that have been
 	// written to.
-	pgstart := hostarch.PageRoundDown(uint64(offset))
-	pgend, ok := hostarch.PageRoundUp(uint64(offset + src.NumBytes()))
-	if !ok {
-		return 0, offset, linuxerr.EINVAL
+	if err := d.inode.invalidateDataMappings(offset, src.NumBytes()); err != nil {
+		return 0, offset, err
 	}
-	mr := memmap.MappableRange{pgstart, pgend}
-	d.inode.mapsMu.Lock()
-	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
-	d.inode.mapsMu.Unlock()
 
 	rw := getHandleReadWriter(ctx, &fd.handle, offset)
 	n, err := src.CopyInTo(ctx, rw)
@@ -402,6 +398,20 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		}
 	}
 	return int64(n), offset, err
+}
+
+// invalidateDataMappings drops translations covering a direct write before
+// the host starts modifying the file.
+func (i *inode) invalidateDataMappings(offset, length int64) error {
+	pgstart := hostarch.PageRoundDown(uint64(offset))
+	pgend, ok := hostarch.PageRoundUp(uint64(offset + length))
+	if !ok {
+		return linuxerr.EINVAL
+	}
+	i.mapsMu.Lock()
+	i.mappings.Invalidate(memmap.MappableRange{pgstart, pgend}, memmap.InvalidateOpts{})
+	i.mapsMu.Unlock()
+	return nil
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.

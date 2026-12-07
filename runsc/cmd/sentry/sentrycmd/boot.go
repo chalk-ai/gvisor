@@ -477,7 +477,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			}
 			b.nvidiaFSChannelFD = int(channel.Fd())
 			argOverride["nvidia-fs-channel-fd"] = strconv.Itoa(b.nvidiaFSChannelFD)
-			settings, err := specutils.CollectNvidiaFSSettings(spec, conf.DirectFS, b.goferMountConfs.GetArray())
+			settings, err := specutils.CollectNvidiaFSSettings(spec, conf, b.goferMountConfs.GetArray())
 			if err != nil {
 				util.Fatalf("discovering nvidia-fs: %v", err)
 			}

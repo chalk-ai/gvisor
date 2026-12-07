@@ -1310,6 +1310,11 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 			},
 		}
 		if nvidiaFS != nil && !m.goferMountConf.ShouldUseOverlayfs() {
+			if nfs := nvidiaFS.NFS; nfs != nil && nfs.Source == m.mount.Source {
+				goferOpts.NvidiaFSNFS = &gofer.NvidiaFSNFSMount{
+					Major: nfs.Major, Minor: nfs.Minor, RootIno: nfs.RootIno, GuestFSUID: nfs.GuestFSUID,
+				}
+			}
 			if v, ok := nvidiaFS.Volumes[m.mount.Source]; ok {
 				goferOpts.NvidiaFSDevices = []gofer.NvidiaFSBlockDevice{{
 					Major: v.Major, Minor: v.Minor, Name: v.Name, FSType: v.Filesystem,

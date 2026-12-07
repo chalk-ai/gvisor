@@ -228,6 +228,10 @@ type filesystem struct {
 	// to this instance of the filesystem and is never restored.
 	nvidiaFSDevice *NvidiaFSBlockDevice `state:"nosave"`
 
+	// nvidiaFSNFS is scoped to the single verified mount and service principal.
+	nvidiaFSNFS        *NvidiaFSNFSMount `state:"nosave"`
+	nvidiaFSNFSMountID uint64            `state:"nosave"`
+
 	// renameMu serves two purposes:
 	//
 	//	- It synchronizes path resolution with renaming initiated by this
@@ -485,6 +489,10 @@ type InternalFilesystemOptions struct {
 	// mount is allowed to use for GPUDirect Storage.
 	NvidiaFSDevices []NvidiaFSBlockDevice `state:"nosave"`
 
+	// NvidiaFSNFS identifies an administrator-qualified authenticated NFS/RDMA
+	// mount. Its worker must already run under the assigned host credential.
+	NvidiaFSNFS *NvidiaFSNFSMount `state:"nosave"`
+
 	// If UniqueID is non-empty, it is used to reassociate the filesystem with
 	// a new server FD during restoration from checkpoint.
 	UniqueID checkpoint.ResourceID
@@ -725,6 +733,14 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	fs.root.refs = atomicbitops.FromInt64(2)
 	fs.nvidiaFSDevice = fs.selectNvidiaFSBlockDevice(iopts.NvidiaFSDevices)
 	fs.iopts.NvidiaFSDevices = nil
+	if grant := iopts.NvidiaFSNFS; grant != nil {
+		if err := fs.configureNvidiaFSNFS(grant); err != nil {
+			fs.root.DecRef(ctx)
+			fs.vfsfs.DecRef(ctx)
+			return nil, nil, err
+		}
+		fs.iopts.NvidiaFSNFS = nil
+	}
 	return &fs.vfsfs, &fs.root.vfsd, nil
 }
 
@@ -1766,6 +1782,9 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 }
 
 func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if nfs := d.inode.fs.nvidiaFSNFS; nfs != nil && uint32(creds.FilesystemKUID) != nfs.GuestFSUID {
+		return linuxerr.EACCES
+	}
 	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.inode.mode.Load()), nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()))
 }
 

@@ -119,7 +119,11 @@ func TestNvidiaFSAssignment(t *testing.T) {
 			if tc.child {
 				spec.Annotations = map[string]string{ContainerdContainerTypeAnnotation: "container"}
 			}
-			major, minors, err := NvidiaFSAssignment(spec, &config.Config{NVProxy: true, NVProxyNvidiaFS: !tc.disabled})
+			conf := &config.Config{NVProxy: true}
+			if !tc.disabled {
+				conf.NVProxyNvidiaFS = config.NvidiaFSAssigned
+			}
+			major, minors, err := NvidiaFSAssignment(spec, conf)
 			if (err != nil) != tc.wantErr || !reflect.DeepEqual(minors, tc.want) || (len(minors) != 0 && major != 508) {
 				t.Errorf("got major=%d, minors=%v, error=%v; want minors=%v, error=%t", major, minors, err, tc.want, tc.wantErr)
 			}
@@ -1853,5 +1857,25 @@ func TestApplyResolvedMounts(t *testing.T) {
 				t.Errorf("mount configs = %#v after an error, want %#v", confs, tc.confs)
 			}
 		})
+	}
+}
+
+func TestNFSWorkerUID(t *testing.T) {
+	const status = "Uid:\t0\t0\t0\t0\n"
+	for _, tc := range []struct {
+		mapping, status string
+		uid             uint
+		ok              bool
+	}{
+		{"0 65534 1", status, 65534, true},
+		{"0 0 4294967295", status, 65534, false},
+		{"0 0 1", status, 0, false},
+		{"0 65533 1", status, 65534, false},
+		{"0 65534 1\n1 0 1", status, 65534, false},
+		{"0 65534 1", "Uid:\t0\t0\t0\t1", 65534, false},
+	} {
+		if got := nfsWorkerUIDMatches(tc.mapping, tc.status, tc.uid); got != tc.ok {
+			t.Errorf("mapping %q, status %q, host UID %d: got %t, want %t", tc.mapping, tc.status, tc.uid, got, tc.ok)
+		}
 	}
 }

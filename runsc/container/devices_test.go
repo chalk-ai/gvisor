@@ -141,7 +141,9 @@ func TestSpecDeviceFilter(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := testutil.TestConfig(t)
 			conf.CharacterDevicePolicy = tc.policy
-			conf.NVProxyNvidiaFS = tc.nvidiaFS
+			if tc.nvidiaFS {
+				conf.NVProxyNvidiaFS = config.NvidiaFSAssigned
+			}
 			conf.RDMAProxy = tc.rdma
 			spec := &specs.Spec{Linux: &specs.Linux{Devices: append(slices.Clone(tc.listed), tc.dev)}}
 			if tc.hooks {
