@@ -27,6 +27,9 @@
 #include <cufile.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <sys/sysmacros.h>
 
 #include <cerrno>
 #include <cstdint>
@@ -85,7 +88,7 @@ int main(int argc, char** argv) {
   bool buffer_registered = false;
   bool file_registered = false;
   bool passed = false;
-  std::string path;
+  int cpu_fd = -1;
   int fd = -1;
   if (!CudaOK("cudaSetDevice(0)", cudaSetDevice(0)) ||
       !CudaOK("cudaFree(0)", cudaFree(nullptr)) ||
@@ -124,11 +127,33 @@ int main(int argc, char** argv) {
     goto cleanup;
   }
 
-  path = std::string(argv[2]) + "/gvisor-cufile-XXXXXX";
-  fd = mkostemp(path.data(), O_CLOEXEC | O_DIRECT);
-  if (fd < 0) {
-    std::perror("FAIL create private O_DIRECT file");
-    goto cleanup;
+  {
+    fd = 198;
+    const int flags = fcntl(fd, F_GETFL);
+    struct stat st{};
+    struct statfs sfs{};
+    if (flags < 0 || fstat(fd, &st) != 0 || fstatfs(fd, &sfs) != 0) {
+      std::perror("FAIL donated storage FD"); goto cleanup;
+    }
+    std::printf("FD198 dev=%u:%u inode=%llu size=%lld flags=%#x fstype=%#lx\n",
+        major(st.st_dev), minor(st.st_dev), (unsigned long long)st.st_ino,
+        (long long)st.st_size, flags, (unsigned long)sfs.f_type);
+    if ((flags & (O_ACCMODE|O_DIRECT)) != (O_RDWR|O_DIRECT) || !S_ISREG(st.st_mode) ||
+        st.st_size != (off_t)kBytes) {
+      std::fputs("FAIL expected private 1 MiB O_RDWR|O_DIRECT regular file\n", stderr);
+      goto cleanup;
+    }
+    cpu_fd = fd;
+    if (std::strcmp(argv[2], "--fd-198-buffered-control") == 0) {
+      struct stat ctrl{};
+      if (fstat(199, &ctrl) != 0 || ctrl.st_dev != st.st_dev || ctrl.st_ino != st.st_ino) {
+        std::fputs("FAIL CPU control FD does not match payload inode\n",stderr); goto cleanup;
+      }
+      cpu_fd = 199;
+    } else if (std::strcmp(argv[2], "--fd-198") != 0) {
+      std::fputs("FAIL expected --fd-198 or --fd-198-buffered-control\n",stderr); goto cleanup;
+    }
+    std::printf("CPU control FD=%d\n",cpu_fd);
   }
   {
     CUfileDescr_t desc{};
@@ -158,7 +183,7 @@ int main(int argc, char** argv) {
     // distinguish GPU DMA from a storage driver accessing CPU shadow pages.
     std::unique_ptr<void, decltype(&std::free)> cpu(
         std::aligned_alloc(4096, kBytes), &std::free);
-    if (!cpu || !Transferred("O_DIRECT pread", pread(fd, cpu.get(), kBytes, 0),
+    if (!cpu || !Transferred("O_DIRECT pread", pread(cpu_fd, cpu.get(), kBytes, 0),
                              kBytes)) {
       if (!cpu) std::perror("FAIL aligned_alloc");
       goto cleanup;
@@ -170,11 +195,11 @@ int main(int argc, char** argv) {
     std::puts("OK CPU verified the GPU-written pattern on disk");
     for (auto& byte : expected) byte ^= 0xa5;
     std::memcpy(cpu.get(), expected.data(), kBytes);
-    if (!Transferred("O_DIRECT pwrite", pwrite(fd, cpu.get(), kBytes, 0),
+    if (!Transferred("O_DIRECT pwrite", pwrite(cpu_fd, cpu.get(), kBytes, 0),
                      kBytes)) {
       goto cleanup;
     }
-    if (fsync(fd) != 0) {
+    if (fsync(cpu_fd) != 0) {
       std::perror("FAIL fsync CPU-written pattern");
       goto cleanup;
     }
@@ -199,10 +224,6 @@ cleanup:
   if (fd >= 0) {
     if (close(fd) != 0) {
       std::perror("FAIL close");
-      passed = false;
-    }
-    if (unlink(path.c_str()) != 0) {
-      std::perror("FAIL unlink test file");
       passed = false;
     }
   }
