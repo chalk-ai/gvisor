@@ -44,6 +44,12 @@ const (
 	requireCudaEnv = "NVIDIA_REQUIRE_CUDA"
 	// AnnotationNVProxy enables nvproxy.
 	AnnotationNVProxy = "dev.gvisor.internal.nvproxy"
+	// AnnotationNVProxyVirtualGPUMinors makes each regular NVIDIA device in
+	// spec.Linux.Devices appear at its path, /dev/nvidia<guest minor>, with
+	// the guest minor number, while nvproxy uses the host device whose minor
+	// number is the entry's minor. Without it, the application sees host
+	// minor numbers.
+	AnnotationNVProxyVirtualGPUMinors = "dev.gvisor.nvproxy.virtual-gpu-minors"
 )
 
 // NVProxyEnabled returns true if nvproxy should be enabled.
@@ -274,4 +280,52 @@ func removeNvproxyFrontendDevices(field, cName string, o, n []specs.LinuxDevice)
 	o = slices.DeleteFunc(slices.Clone(o), shouldDelete)
 	n = slices.DeleteFunc(slices.Clone(n), shouldDelete)
 	return o, n, nil
+}
+
+var nvidiaRegularDevicePathRegex = regexp.MustCompile(`^/dev/nvidia(\d+)$`)
+
+// NVProxyHostMinorsByGuest returns the guest-to-host minor number mapping that
+// spec requests for regular NVIDIA devices, or nil if spec does not request
+// virtualized minor numbers. See AnnotationNVProxyVirtualGPUMinors.
+func NVProxyHostMinorsByGuest(spec *specs.Spec) (map[uint32]uint32, error) {
+	if !AnnotationToBool(spec, AnnotationNVProxyVirtualGPUMinors) {
+		return nil, nil
+	}
+	hostByGuest := make(map[uint32]uint32)
+	if spec.Linux == nil {
+		return hostByGuest, nil
+	}
+	for _, dev := range spec.Linux.Devices {
+		if !IsNVProxyRegularDevice(dev) {
+			continue
+		}
+		guest, ok := NVProxyGuestMinorFromPath(dev.Path)
+		if !ok {
+			return nil, fmt.Errorf("NVIDIA device with minor number %d is at %q, want /dev/nvidia<guest minor>", dev.Minor, dev.Path)
+		}
+		if host, ok := hostByGuest[guest]; ok && host != uint32(dev.Minor) {
+			return nil, fmt.Errorf("NVIDIA device %q is mapped to both host minor numbers %d and %d", dev.Path, host, dev.Minor)
+		}
+		hostByGuest[guest] = uint32(dev.Minor)
+	}
+	return hostByGuest, nil
+}
+
+// IsNVProxyRegularDevice returns true if dev is a regular NVIDIA device
+// (/dev/nvidia#) by device number.
+func IsNVProxyRegularDevice(dev specs.LinuxDevice) bool {
+	return dev.Type == "c" && dev.Major == nvgpu.NV_MAJOR_DEVICE_NUMBER && dev.Minor >= 0 && dev.Minor <= nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX
+}
+
+// NVProxyGuestMinorFromPath returns N for path /dev/nvidiaN.
+func NVProxyGuestMinorFromPath(path string) (uint32, bool) {
+	ms := nvidiaRegularDevicePathRegex.FindStringSubmatch(path)
+	if ms == nil {
+		return 0, false
+	}
+	minor, err := strconv.ParseUint(ms[1], 10, 32)
+	if err != nil || minor > nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX {
+		return 0, false
+	}
+	return uint32(minor), true
 }

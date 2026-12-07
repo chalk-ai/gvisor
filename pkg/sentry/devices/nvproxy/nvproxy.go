@@ -58,6 +58,10 @@ type Options struct {
 
 	// If UseDevGofer is true, open device files via gofer.
 	UseDevGofer bool
+
+	// Minors virtualizes regular device minor numbers. If Minors is nil, the
+	// application sees host minor numbers.
+	Minors *MinorMapping
 }
 
 // Register registers all devices implemented by this package, and specified by
@@ -67,6 +71,9 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 	// The kernel driver's interface is unstable, so only allow versions of the
 	// driver that are known to be supported.
 	log.Infof("NVIDIA driver version: %s", opts.DriverVersion)
+	if opts.Minors != nil {
+		log.Infof("NVIDIA device minor numbers (guest=>host): %v", opts.Minors)
+	}
 	abiEntry, ok := abis[opts.DriverVersion]
 	if !ok {
 		return nil, fmt.Errorf("unsupported Nvidia driver version: %s", opts.DriverVersion)
@@ -85,6 +92,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		version:                opts.DriverVersion,
 		capsEnabled:            opts.DriverCaps,
 		useDevGofer:            opts.UseDevGofer,
+		minors:                 opts.Minors,
 		procDriverNvidiaParams: opts.HostSettings.ProcDriverNvidiaParams,
 		frontendFDs:            make(map[*frontendFD]struct{}),
 		clients:                make(map[nvgpu.Handle]*rootClient),
@@ -244,6 +252,9 @@ type nvproxy struct {
 	procDriverNvidiaParams string
 	devInfo                DeviceInfo
 	regularDevs            [nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1]*frontendDevice
+	// minors is nil when regular device minor numbers are not virtualized.
+	// regularDevs and frontendDevice.minor use guest minor numbers.
+	minors *MinorMapping
 
 	fdsMu       fdsMutex `state:"nosave"`
 	frontendFDs map[*frontendFD]struct{}

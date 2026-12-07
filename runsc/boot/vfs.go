@@ -1917,6 +1917,18 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 			}
 			log.Infof("Switching %v device major number from %d to %d", devSpec.Path, devSpec.Major, major)
 		}
+	} else if specutils.IsNVProxyRegularDevice(devSpec) && specutils.AnnotationToBool(info.spec, specutils.AnnotationNVProxyVirtualGPUMinors) {
+		// The device file uses the guest minor number from its path; nvproxy
+		// maps it to devSpec.Minor on the host. specutils.NVProxyHostMinorsByGuest
+		// has already rejected paths without a guest minor number.
+		guest, ok := specutils.NVProxyGuestMinorFromPath(devSpec.Path)
+		if !ok {
+			return fmt.Errorf("NVIDIA device with minor number %d is at %q, want /dev/nvidia<guest minor>", devSpec.Minor, devSpec.Path)
+		}
+		if guest != minor {
+			log.Infof("Switching %s device minor number from host %d to guest %d", devSpec.Path, minor, guest)
+		}
+		minor = guest
 	} else if devSpec.Path == "/dev/nvidia-uvm" || devSpec.Path == "/dev/nvidia-uvm-tools" {
 		if info.nvproxyDevInfo.UVMDevMajor != 0 && major != info.nvproxyDevInfo.UVMDevMajor {
 			major = info.nvproxyDevInfo.UVMDevMajor
@@ -1944,7 +1956,12 @@ func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, 
 	if err != nil {
 		return fmt.Errorf("NVIDIA driver capabilities: %w", err)
 	}
+	minors, err := nvproxyMinorMapping(map[string]*specs.Spec{"": info.spec})
+	if err != nil {
+		return fmt.Errorf("NVIDIA device minor numbers: %w", err)
+	}
 	devInfo, err := nvproxy.Register(vfsObj, &nvproxy.Options{
+		Minors:                 minors,
 		DriverVersion:          nvidiaDriverVersion,
 		DriverCaps:             driverCaps,
 		AllowUnsupportedDriver: info.conf.NVProxyAllowUnsupportedDriver,

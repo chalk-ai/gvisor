@@ -44,10 +44,12 @@ go_test(
     size = "small",
     srcs = [
         "gofer_conf_test.go",
+        "nvidia_minors_test.go",
         "specutils_test.go",
     ],
     embed = [":specutils"],
     deps = [
+        "//pkg/abi/nvgpu",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//runsc/config",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",

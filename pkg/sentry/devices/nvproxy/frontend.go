@@ -50,20 +50,28 @@ func (dev *frontendDevice) isCtlDevice() bool {
 	return dev.minor == nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE
 }
 
-func (dev *frontendDevice) basename() string {
+// basename returns the name of the host device file. It returns false for a
+// guest minor number that has no host device.
+func (dev *frontendDevice) basename() (string, bool) {
 	if dev.isCtlDevice() {
-		return "nvidiactl"
+		return "nvidiactl", true
 	}
-	return fmt.Sprintf("nvidia%d", dev.minor)
+	host, ok := dev.nvp.minors.hostMinor(dev.minor)
+	return fmt.Sprintf("nvidia%d", host), ok
 }
 
 // Open implements vfs.Device.Open.
 func (dev *frontendDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	basename, ok := dev.basename()
+	if !ok {
+		// Equivalent to opening a device file whose device is absent.
+		return nil, linuxerr.ENXIO
+	}
 	fd := &frontendFD{
 		dev: dev,
 	}
 	var err error
-	fd.hostFD, fd.containerName, err = openHostDevFile(ctx, dev.basename(), dev.nvp.useDevGofer, opts.Flags)
+	fd.hostFD, fd.containerName, err = openHostDevFile(ctx, basename, dev.nvp.useDevGofer, opts.Flags)
 	if err != nil {
 		return nil, err
 	}
@@ -333,6 +341,40 @@ func frontendIoctlBytes(fi *frontendIoctlState) (uintptr, error) {
 	n, err := frontendIoctlInvokeNoStatus(fi, &ioctlParams[0])
 	if err != nil {
 		return n, err
+	}
+	if _, err := fi.t.CopyOutBytes(fi.ioctlParamsAddr, ioctlParams); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// frontendIoctlCardInfo implements NV_ESC_CARD_INFO, whose parameter is an
+// array of nv_ioctl_card_info_t that reports each GPU's minor number.
+func frontendIoctlCardInfo(fi *frontendIoctlState) (uintptr, error) {
+	minors := fi.fd.dev.nvp.minors
+	if minors == nil {
+		return frontendIoctlBytes(fi)
+	}
+	var card nvgpu.IoctlCardInfo
+	cardSize := uint32(card.SizeBytes())
+	if fi.ioctlParamsSize == 0 || fi.ioctlParamsSize%cardSize != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	ioctlParams := make([]byte, fi.ioctlParamsSize)
+	if _, err := fi.t.CopyInBytes(fi.ioctlParamsAddr, ioctlParams); err != nil {
+		return 0, err
+	}
+	n, err := frontendIoctlInvokeNoStatus(fi, &ioctlParams[0])
+	if err != nil {
+		return n, err
+	}
+	cards := make([]nvgpu.IoctlCardInfo, fi.ioctlParamsSize/cardSize)
+	for i := range cards {
+		cards[i].UnmarshalBytes(ioctlParams[uint32(i)*cardSize:])
+	}
+	minors.translateCardInfo(cards)
+	for i := range cards {
+		cards[i].MarshalBytes(ioctlParams[uint32(i)*cardSize:])
 	}
 	if _, err := fi.t.CopyOutBytes(fi.ioctlParamsAddr, ioctlParams); err != nil {
 		return n, err

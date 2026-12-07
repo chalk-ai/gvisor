@@ -141,7 +141,8 @@ func getMemoryType(ctx context.Context, mapDev *frontendDevice, cachingType uint
 		// framebuffer memory seem to be fairly common, but none of our tests
 		// result in any IS_UD_OFFSET (USERD?) mappings.
 		if log.IsLogging(log.Debug) {
-			ctx.Debugf("nvproxy: inferred memory type %v for mapping of %s", hostarch.MemoryTypeUncached, mapDev.basename())
+			basename, _ := mapDev.basename()
+			ctx.Debugf("nvproxy: inferred memory type %v for mapping of %s", hostarch.MemoryTypeUncached, basename)
 		}
 		return hostarch.MemoryTypeUncached
 	}

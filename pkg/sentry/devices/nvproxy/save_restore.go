@@ -193,7 +193,19 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 		panic(fmt.Sprintf("driver version %q not found in abis map", nvp.version))
 	}
 	nvp.abi = abiEntry.cons()
-	if dr := DeviceRemappingFromContext(ctx); dr != nil {
+	if minors, ok := minorMappingFromContext(ctx); ok {
+		if (minors == nil) != (nvp.minors == nil) {
+			// Saved FDs and device files use guest minor numbers if and
+			// only if the saved sandbox virtualized them.
+			panic(fmt.Sprintf("nvproxy: cannot restore with minor mapping %v a sandbox saved with minor mapping %v", minors, nvp.minors))
+		}
+		// Guest minor numbers are stable across restore; only the host GPUs
+		// behind them change. The restore-time mapping pairs saved and
+		// restored GPUs by guest minor number (see runsc/boot/nvproxy.go), so
+		// it agrees with any DeviceRemapping below.
+		nvp.minors = minors
+	}
+	if dr := DeviceRemappingFromContext(ctx); dr != nil && nvp.minors == nil {
 		// Remap frontendFDs to their new frontendDevices.
 		// frontendFD.vfsfd.VirtualDentry() will still point to the original
 		// dentry, so e.g. /proc/[pid]/fd/ will be incorrect, but we don't have
@@ -215,6 +227,8 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 				fd.dev = nvp.regularDevs[dr.NewDeviceByOld[oldDev].Minor]
 			}
 		}()
+	}
+	if dr := DeviceRemappingFromContext(ctx); dr != nil {
 		// Remap objects to their new devices.
 		// Calls to CheckDevicesRemappable() already checked that all subdevice
 		// instances are 0, so we don't need to update any NV20_SUBDEVICE_0
@@ -302,7 +316,10 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 }
 
 func (fd *frontendFD) load(ctx goContext.Context) {
-	basename := fd.dev.basename()
+	basename, ok := fd.dev.basename()
+	if !ok {
+		panic(fmt.Sprintf("nvproxy: restored GPU minor number %d has no host device under minor mapping %v", fd.dev.minor, fd.dev.nvp.minors))
+	}
 	fd.hostFD = openHostDevFileForRestore(ctx, basename, fd.dev.nvp.useDevGofer, fd.containerName, fd.vfsfd.StatusFlags())
 	if err := fdnotifier.AddFD(fd.hostFD, &fd.internalQueue); err != nil {
 		panic(fmt.Sprintf("fdnotifier.AddFD(%d) failed for %s device: %v", fd.hostFD, basename, err))

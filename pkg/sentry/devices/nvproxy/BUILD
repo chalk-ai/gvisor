@@ -49,6 +49,7 @@ go_library(
         "frontend_mmap_unsafe.go",
         "frontend_unsafe.go",
         "handlers.go",
+        "minors.go",
         "nvproxy.go",
         "nvproxy_unsafe.go",
         "object.go",
@@ -103,7 +104,10 @@ go_library(
 
 go_test(
     name = "nvproxy_test",
-    srcs = ["nvproxy_test.go"],
+    srcs = [
+        "minors_test.go",
+        "nvproxy_test.go",
+    ],
     embed = [":nvproxy"],
     deps = [
         "//pkg/abi/nvgpu",
