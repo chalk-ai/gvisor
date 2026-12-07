@@ -127,8 +127,6 @@ func isEpollable(fd int) bool {
 //
 // +stateify savable
 type inode struct {
-	// Set once before exposing this single donated file to the guest.
-	nfsExperimentStat bool `state:"nosave"`
 	kernfs.InodeNoStatFS
 	kernfs.InodeAnonymous // inode is effectively anonymous because it represents a donated FD.
 	kernfs.InodeNotDirectory
@@ -295,8 +293,6 @@ func newInode(ctx context.Context, fs *filesystem, hostFD int, savable bool, res
 
 // NewFDOptions contains options to NewFD.
 type NewFDOptions struct {
-	// NFSExperiment is restricted to administrator-donated, pre-authorized files.
-	NFSExperiment bool
 	// If Savable is true, the host file descriptor may be saved/restored by
 	// numeric value. RestoreKey is used to map the FD after restore.
 	Savable bool
@@ -399,17 +395,6 @@ func NewFD(ctx context.Context, mnt *vfs.Mount, hostFD int, opts *NewFDOptions) 
 	// For simplicity, fileDescription.offset is set to 0. Technically, we
 	// should only set to 0 on files that are not seekable (sockets, pipes,
 	// etc.), and use the offset from the host fd otherwise when importing.
-	if opts.NFSExperiment {
-		appFD, err := i.openWithFlags(ctx, d, mnt, fileType, flags&(supportedOpenFlags|unix.O_DIRECT))
-		if err != nil {
-			return nil, err
-		}
-		file := appFD.Impl().(*fileDescription)
-		i.nfsExperimentStat = true
-		file.nfsExperiment = true
-		file.nfsExperimentUID = opts.UID
-		return appFD, nil
-	}
 	return i.open(ctx, d, mnt, fileType, flags)
 }
 
@@ -779,10 +764,7 @@ func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentr
 const supportedOpenFlags = unix.O_ACCMODE | unix.O_NONBLOCK | unix.O_DSYNC | unix.O_SYNC | unix.O_APPEND
 
 func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, fileType linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
-	return i.openWithFlags(ctx, d, mnt, fileType, flags&supportedOpenFlags)
-}
-
-func (i *inode) openWithFlags(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, fileType linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
+	flags &= supportedOpenFlags
 	switch fileType {
 	case unix.S_IFSOCK:
 		if i.tty != nil {
@@ -867,9 +849,7 @@ func newEndpoint(ctx context.Context, hostFD int, queue *waiter.Queue) (transpor
 //
 // +stateify savable
 type fileDescription struct {
-	nfsExperiment    bool      `state:"nosave"`
-	nfsExperimentUID auth.KUID `state:"nosave"`
-	vfsfd            vfs.FileDescription
+	vfsfd vfs.FileDescription
 	vfs.FileDescriptionDefaultImpl
 	vfs.LockFD
 
@@ -905,68 +885,6 @@ func (f *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) 
 // Stat implements vfs.FileDescriptionImpl.Stat.
 func (f *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
 	return f.inode.Stat(ctx, f.vfsfd.Mount().Filesystem(), opts)
-}
-
-// StatFS returns authentic metadata for the one explicitly donated NFS inode.
-// Linux Fstatfs in this gVisor revision calls the filesystem's StatFSAt, whose
-// kernfs implementation invokes this method even for a descriptor-only file.
-func (i *inode) StatFS(ctx context.Context, fsObj *vfs.Filesystem) (linux.Statfs, error) {
-	if !i.nfsExperimentStat {
-		return i.InodeNoStatFS.StatFS(ctx, fsObj)
-	}
-	var fs unix.Statfs_t
-	if err := unix.Fstatfs(i.hostFD, &fs); err != nil {
-		return linux.Statfs{}, err
-	}
-	if fs.Type != unix.NFS_SUPER_MAGIC {
-		return linux.Statfs{}, linuxerr.EOPNOTSUPP
-	}
-	return linux.Statfs{
-		Type: uint64(fs.Type), BlockSize: int64(fs.Bsize),
-		Blocks: fs.Blocks, BlocksFree: fs.Bfree, BlocksAvailable: fs.Bavail,
-		Files: fs.Files, FilesFree: fs.Ffree, FSID: fs.Fsid.Val,
-		NameLength: uint64(fs.Namelen), FragmentSize: int64(fs.Frsize), Flags: uint64(fs.Flags),
-	}, nil
-}
-
-func (f *fileDescription) StatFS(ctx context.Context) (linux.Statfs, error) {
-	return f.inode.StatFS(ctx, f.vfsfd.Mount().Filesystem())
-}
-
-// WithNvidiaFSFD borrows the same NFS open description. Its RPC open context
-// belongs to the dedicated principal who authorized this individual scratch
-// file. An independently opened description does not receive the grant.
-func (f *fileDescription) WithNvidiaFSFD(ctx context.Context, write bool, offset, length int64, fn func(int) (int64, error)) error {
-	if !f.nfsExperiment || auth.CredentialsFromContext(ctx).EffectiveKUID != f.nfsExperimentUID {
-		return linuxerr.EACCES
-	}
-	if offset < 0 || length <= 0 || length > 1<<20 || offset > (1<<20)-length {
-		return linuxerr.EINVAL
-	}
-	if (write && (!f.vfsfd.IsWritable() || f.vfsfd.StatusFlags()&linux.O_APPEND != 0)) || (!write && !f.vfsfd.IsReadable()) {
-		return linuxerr.EBADF
-	}
-	flags, err := unix.FcntlInt(uintptr(f.inode.hostFD), unix.F_GETFL, 0)
-	if err != nil {
-		return err
-	}
-	if flags&(unix.O_DIRECT|unix.O_APPEND|unix.O_ACCMODE) != unix.O_DIRECT|unix.O_RDWR || f.vfsfd.StatusFlags()&linux.O_DIRECT == 0 {
-		return linuxerr.EOPNOTSUPP
-	}
-	if write {
-		limit, err := vfs.CheckLimit(ctx, offset, length)
-		if err != nil {
-			return err
-		}
-		if limit < length {
-			return linuxerr.EFBIG
-		}
-	}
-	n, err := fn(f.inode.hostFD)
-	if n < 0 || n > length {
-		return linuxerr.EIO
-	}
-	return err
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.

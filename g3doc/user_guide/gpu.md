@@ -94,6 +94,23 @@ with cuFile compatibility mode and PCI P2PDMA disabled. To establish that
 both transfers used the module, capture the sandbox ioctl trace or the host
 driver's transfer counters as well.
 
+### A100 hardware validation
+
+A systrap sandbox on an A100 registered a 1 MiB GPU buffer with cuFile. The
+host driver recorded the BAR1 mapping and its release. The test host's local
+NVMe disks belonged to a RAID5 array that native cuFile rejected at file
+registration. The local NVMe transfer path still needs an end-to-end run on
+a qualifying volume.
+
+A separate [NFS/RDMA test revision](https://github.com/chalk-ai/gvisor/tree/b151f73976f25e0ab31ab76704b7df77ac4e90aa/test/gpu/nvidia_fs/nfs_rdma)
+exercised the same scalar I/O implementation by giving the sandbox one file
+already opened under a Kerberos identity. The sandbox used `--network=none`
+and stock cuFile. The CPU verified a 1 MiB GPU write, then the GPU verified
+a different 1 MiB CPU write. The host counted one nvidia-fs WRITE and one
+READ with zero errors. Repeating the run without the file grant produced
+zero storage operations. The linked revision preserves the single-file
+launcher and probe for reproducing that experiment.
+
 ## Environments
 
 The `runsc` flag `--nvproxy` must be specified to enable GPU support. gVisor

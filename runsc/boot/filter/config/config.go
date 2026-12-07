@@ -235,7 +235,6 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	if opt.NVProxy {
 		s.Merge(nvproxy.Filters(opt.NVProxyCaps))
 		if opt.NvidiaFS && opt.NVProxyCaps&nvconf.CapCompute != 0 {
-			s.Add(unix.SYS_FCNTL, seccomp.PerArg{seccomp.NonNegativeFD{}, seccomp.EqualTo(unix.F_GET_SEALS)})
 			for _, cmd := range []uint32{nvgpu.NVFS_IOCTL_MAP, nvgpu.NVFS_IOCTL_READ, nvgpu.NVFS_IOCTL_WRITE} {
 				s.Add(unix.SYS_IOCTL, seccomp.PerArg{seccomp.NonNegativeFD{}, seccomp.EqualTo(cmd)})
 			}
