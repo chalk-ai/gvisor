@@ -64,19 +64,23 @@ bool Transferred(const char* op, ssize_t bytes, size_t expected) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 3) {
-    std::fprintf(stderr, "usage: %s STRICT_CONFIG MOUNT_OR_--buffer-only\n",
+  const bool allow_compat = argc == 4 && std::strcmp(argv[3], "--allow-compat") == 0;
+  const bool force_compat = argc == 4 && std::strcmp(argv[3], "--force-compat") == 0;
+  const bool compat = allow_compat || force_compat;
+  if ((argc != 3 && !compat) || (compat && std::strcmp(argv[2], "--buffer-only") == 0)) {
+    std::fprintf(stderr, "usage: %s CONFIG MOUNT_OR_--buffer-only [--allow-compat|--force-compat]\n",
                  argv[0]);
     return 2;
   }
   if (access(argv[1], R_OK) != 0 ||
       setenv("CUFILE_ENV_PATH_JSON", argv[1], 1) != 0 ||
-      setenv("CUFILE_ALLOW_COMPAT_MODE", "false", 1) != 0 ||
-      setenv("CUFILE_FORCE_COMPAT_MODE", "false", 1) != 0 ||
+      setenv("CUFILE_ALLOW_COMPAT_MODE", compat ? "true" : "false", 1) != 0 ||
+      setenv("CUFILE_FORCE_COMPAT_MODE", force_compat ? "true" : "false", 1) != 0 ||
       setenv("CUFILE_USE_PCIP2PDMA", "false", 1) != 0) {
-    std::perror("FAIL strict configuration");
+    std::perror("FAIL cuFile configuration");
     return 1;
   }
+  std::printf("Requested cuFile compatibility: allow=%d force=%d\n", compat, force_compat);
   constexpr size_t kBytes = 1 << 20;
   const bool buffer_only = std::strcmp(argv[2], "--buffer-only") == 0;
   CUfileDrvProps_t props{};
@@ -96,8 +100,8 @@ int main(int argc, char** argv) {
   if (!GdsOK("cuFileDriverGetProperties", cuFileDriverGetProperties(&props))) {
     goto cleanup;
   }
-  if (props.nvfs.dcontrolflags & (1U << CU_FILE_ALLOW_COMPAT_MODE)) {
-    std::fputs("FAIL cuFile reports compatibility mode enabled\n", stderr);
+  if (static_cast<bool>(props.nvfs.dcontrolflags & (1U << CU_FILE_ALLOW_COMPAT_MODE)) != compat) {
+    std::fputs("FAIL cuFile reports unexpected compatibility setting\n", stderr);
     goto cleanup;
   }
 #if CUDART_VERSION >= 12090
@@ -106,19 +110,20 @@ int main(int argc, char** argv) {
     if (!GdsOK("cuFileGetParameterBool", cuFileGetParameterBool(param, &enabled))) {
       goto cleanup;
     }
-    if (enabled) {
-      std::fprintf(stderr, "FAIL cuFile enabled excluded transfer mode %d\n",
+    if (enabled != (param == CUFILE_PARAM_FORCE_COMPAT_MODE && force_compat)) {
+      std::fprintf(stderr, "FAIL unexpected cuFile transfer mode %d\n",
                    param);
       goto cleanup;
     }
   }
 #endif
-  if (!CudaOK("cudaMalloc", cudaMalloc(&gpu, kBytes)) ||
-      !GdsOK("cuFileBufRegister", cuFileBufRegister(gpu, kBytes, 0))) {
-    goto cleanup;
+  if (!CudaOK("cudaMalloc", cudaMalloc(&gpu, kBytes))) goto cleanup;
+  // The CPU-only control also runs when no nvidia-fs channel is assigned.
+  if (!force_compat) {
+    if (!GdsOK("cuFileBufRegister", cuFileBufRegister(gpu, kBytes, 0))) goto cleanup;
+    buffer_registered = true;
+    std::puts("OK registered 1 MiB of GPU memory");
   }
-  buffer_registered = true;
-  std::puts("OK registered 1 MiB of GPU memory");
   if (buffer_only) {
     passed = true;
     goto cleanup;
@@ -213,7 +218,7 @@ cleanup:
   if (!GdsOK("cuFileDriverClose", cuFileDriverClose())) passed = false;
   if (passed) {
     std::puts(buffer_only ? "PASS GPU buffer registration only"
-                          : "PASS strict cuFile 1 MiB GPU write and GPU read, independently verified");
+                          : "PASS cuFile 1 MiB GPU write and GPU read, independently verified");
   }
   return passed ? 0 : 1;
 }

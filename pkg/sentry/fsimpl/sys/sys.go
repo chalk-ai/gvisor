@@ -198,6 +198,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				return nil, nil, err
 			}
 			block, devBlock = rdmaDirs.block, rdmaDirs.devBlock
+			if rdmaDirs.busVirtio != nil {
+				busSub["virtio"] = rdmaDirs.busVirtio
+			}
 			for name, sub := range rdmaDirs.devices {
 				// The TPU-proxy devices and the RDMA ConnectX devices come from
 				// two different accelerator stacks and aren't exposed to the

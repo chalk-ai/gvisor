@@ -915,9 +915,18 @@ func TestNvidiaFSBlockTopology(t *testing.T) {
 		Partition: 2, NamespaceID: 7, LogicalBlockSize: 4096,
 		Model: "test NVMe", WWID: "eui.abcd",
 	}
-	s := newTestSystemWithInternalData(t, &sys.InternalData{NvidiaFSVolumes: []nvconf.NvidiaFSVolume{v}})
+	virtio := nvconf.NvidiaFSVolume{
+		Major: 253, Minor: 33, Name: "vdc1", Filesystem: "ext4",
+		PCIPath: "devices/pci0000:00/0000:00:02.6/0000:07:00.0", Partition: 1, LogicalBlockSize: 512,
+		Virtio: &nvconf.VirtioBlock{Device: "virtio6", Disk: "vdc", DiskMajor: 253, DiskMinor: 32},
+	}
+	s := newTestSystemWithInternalData(t, &sys.InternalData{NvidiaFSVolumes: []nvconf.NvidiaFSVolume{v, virtio}})
 	defer s.Destroy()
 	for p, want := range map[string]string{
+		"/dev/block/253:33/uevent":                             "MAJOR=253\nMINOR=33\nDEVNAME=vdc1\nDEVTYPE=partition\nID_FS_TYPE=ext4\nID_FS_USAGE=filesystem\n",
+		"/dev/block/253:33/partition":                          "1\n",
+		"/class/block/vdc/queue/logical_block_size":            "512\n",
+		"/bus/virtio/drivers/virtio_blk/virtio6/block/vdc/dev": "253:32\n",
 		"/dev/block/259:19/partition":                          "2\n",
 		"/class/block/nvme4n7p2/dev":                           "259:19\n",
 		"/dev/block/259:19/uevent":                             "MAJOR=259\nMINOR=19\nDEVNAME=nvme4n7p2\nDEVTYPE=partition\nID_FS_TYPE=ext4\nID_FS_USAGE=filesystem\n",
@@ -932,8 +941,9 @@ func TestNvidiaFSBlockTopology(t *testing.T) {
 			t.Errorf("%s: got %q, %v; want %q", p, got, err, want)
 		}
 	}
-	if _, err := readTestFile(s,
-		"/dev/block/259:20/dev"); err == nil {
-		t.Error("unassigned device exists")
+	for _, absent := range []string{"/dev/block/259:20/dev", "/dev/block/253:34/dev", "/bus/pci/drivers/nvme/0000:07:00.0/class"} {
+		if _, err := readTestFile(s, absent); err == nil {
+			t.Errorf("unexpected sysfs entry %s", absent)
+		}
 	}
 }

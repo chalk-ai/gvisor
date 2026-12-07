@@ -27,10 +27,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// NvidiaFSVolume describes an explicitly mounted ext4 volume backed by one
-// local PCI NVMe namespace (or a partition on that namespace). PCIPath is the
-// path of its controller's PCI function relative to /sys. No device access is
-// granted by this metadata.
+// NvidiaFSVolume describes the block device backing an explicit ext4 bind.
+// PCIPath is relative to /sys. A virtio-blk volume provides metadata for
+// cuFile's POSIX fallback. Only a qualified NVMe volume can supply a DMA FD.
 type NvidiaFSVolume struct {
 	Major, Minor                             uint32
 	Name, Filesystem                         string
@@ -38,29 +37,55 @@ type NvidiaFSVolume struct {
 	Controller, Namespace, PCIPath           string
 	LogicalBlockSize, NamespaceID, Partition uint32
 	Model, WWID                              string
+	Virtio                                   *VirtioBlock
 }
+
+// VirtioBlock identifies the virtio device and whole disk owning the mount.
+type VirtioBlock struct {
+	Device, Disk         string
+	DiskMajor, DiskMinor uint32
+}
+
+var virtioDiskName = regexp.MustCompile(`^(vd[a-z]+)([1-9][0-9]*)?$`)
+var virtioDeviceName = regexp.MustCompile(`^virtio(0|[1-9][0-9]*)$`)
 
 var nvfsNamespaceName = regexp.MustCompile(`^(nvme(?:0|[1-9][0-9]*))n([1-9][0-9]*)(?:p([1-9][0-9]*))?$`)
 var nvfsPCIPath = regexp.MustCompile(`^devices/pci[0-9a-f]{4,}:[0-9a-f]{2}(/[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}[.][0-7])+$`)
 
-// Valid reports whether the snapshot contains a consistent local NVMe device.
-// The PCI path and device names are used when constructing synthetic symlinks.
+// Valid checks the snapshot before it is used to construct guest sysfs paths.
 func (v *NvidiaFSVolume) Valid() bool {
-	m := nvfsNamespaceName.FindStringSubmatch(v.Name)
-	if m == nil || v.Filesystem != "ext4" || v.Controller != m[1] || v.Namespace != m[1]+"n"+m[2] ||
-		!nvfsPCIPath.MatchString(v.PCIPath) || v.Major == 0 || v.NamespaceMajor == 0 ||
-		v.NamespaceID == 0 || v.LogicalBlockSize == 0 || v.LogicalBlockSize&(v.LogicalBlockSize-1) != 0 {
+	if v.Filesystem != "ext4" || !nvfsPCIPath.MatchString(v.PCIPath) || v.Major == 0 ||
+		v.LogicalBlockSize == 0 || v.LogicalBlockSize&(v.LogicalBlockSize-1) != 0 {
 		return false
 	}
-	if v.Partition == 0 {
-		return m[3] == "" && v.Major == v.NamespaceMajor && v.Minor == v.NamespaceMinor
+	var partition string
+	var diskMajor, diskMinor uint32
+	if b := v.Virtio; b != nil {
+		m := virtioDiskName.FindStringSubmatch(v.Name)
+		if m == nil || b.Disk != m[1] || !virtioDeviceName.MatchString(b.Device) {
+			return false
+		}
+		partition, diskMajor, diskMinor = m[2], b.DiskMajor, b.DiskMinor
+	} else {
+		m := nvfsNamespaceName.FindStringSubmatch(v.Name)
+		if m == nil || v.Controller != m[1] || v.Namespace != m[1]+"n"+m[2] || v.NamespaceID == 0 {
+			return false
+		}
+		partition, diskMajor, diskMinor = m[3], v.NamespaceMajor, v.NamespaceMinor
 	}
-	return m[3] == strconv.FormatUint(uint64(v.Partition), 10) && (v.Major != v.NamespaceMajor || v.Minor != v.NamespaceMinor)
+	if diskMajor == 0 {
+		return false
+	}
+	sameDevice := v.Major == diskMajor && v.Minor == diskMinor
+	if v.Partition == 0 {
+		return partition == "" && sameDevice
+	}
+	return partition == strconv.FormatUint(uint64(v.Partition), 10) && !sameDevice
 }
 
 // DiscoverNvidiaFSVolume checks the filesystem pinned by the supplied host
-// bind source. Missing NVMe integration and other storage types are ordinary
-// unsupported mounts and return (nil, nil).
+// bind source. PCI virtio-blk supports CPU fallback independently of the NVMe
+// driver. Unsupported mounts return (nil, nil).
 func DiscoverNvidiaFSVolume(source, modules string) (*NvidiaFSVolume, error) {
 	nvme := false
 	for _, line := range strings.Split(modules, "\n") {
@@ -70,10 +95,12 @@ func DiscoverNvidiaFSVolume(source, modules string) (*NvidiaFSVolume, error) {
 			break
 		}
 	}
-	if !nvme {
+	fd, err := unix.Open(source, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if !nvme && (os.IsNotExist(err) || os.IsPermission(err)) {
+		// A bind supplied by the gofer may not be reachable in this namespace.
+		// Optional block metadata must not prevent mounting it normally.
 		return nil, nil
 	}
-	fd, err := unix.Open(source, unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -102,9 +129,9 @@ func DiscoverNvidiaFSVolume(source, modules string) (*NvidiaFSVolume, error) {
 	if err != nil || !ext4 {
 		return nil, err
 	}
-	vol, err := collectNVFSBlock("/sys", st.Dev_major, st.Dev_minor)
-	if err != nil || vol == nil {
-		return nil, err
+	vol, err := collectNVFSBlock("/sys", st.Dev_major, st.Dev_minor, nvme)
+	if err != nil || vol == nil || vol.Virtio != nil {
+		return vol, err
 	}
 	// mountinfo omits default superblock options on modern kernels. The ext4
 	// proc file reports the effective mode, including implicit data=ordered.
@@ -193,7 +220,7 @@ func nvfsDevNumbers(path string) (uint32, uint32, error) {
 	return uint32(major), uint32(minor), nil
 }
 
-func collectNVFSBlock(sysRoot string, major, minor uint32) (*NvidiaFSVolume, error) {
+func collectNVFSBlock(sysRoot string, major, minor uint32, nvmeRegistered bool) (*NvidiaFSVolume, error) {
 	block, err := filepath.EvalSymlinks(filepath.Join(sysRoot, "dev", "block", fmt.Sprintf("%d:%d", major, minor)))
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -202,6 +229,12 @@ func collectNVFSBlock(sysRoot string, major, minor uint32) (*NvidiaFSVolume, err
 		return nil, err
 	}
 	name := filepath.Base(block)
+	if disk := virtioDiskName.FindStringSubmatch(name); disk != nil {
+		return collectVirtioBlock(sysRoot, block, disk[1], disk[2], major, minor)
+	}
+	if !nvmeRegistered {
+		return nil, nil
+	}
 	m := nvfsNamespaceName.FindStringSubmatch(name)
 	if m == nil {
 		return nil, nil
@@ -298,4 +331,64 @@ func collectNVFSBlock(sysRoot string, major, minor uint32) (*NvidiaFSVolume, err
 		return nil, nil
 	}
 	return vol, nil
+}
+
+// collectVirtioBlock verifies the kernel driver and disk/partition relationship.
+// Only the disk owning this filesystem and its selected partition are published.
+func collectVirtioBlock(sysRoot, block, disk, partNumber string, major, minor uint32) (*NvidiaFSVolume, error) {
+	whole := block
+	v := &NvidiaFSVolume{Major: major, Minor: minor, Name: filepath.Base(block), Filesystem: "ext4"}
+	if partNumber != "" {
+		whole = filepath.Dir(block)
+		part, err := readNVFSUint(filepath.Join(block, "partition"))
+		if err != nil {
+			return nil, err
+		}
+		if strconv.FormatUint(uint64(part), 10) != partNumber {
+			return nil, nil
+		}
+		v.Partition = part
+	}
+	bus := filepath.Dir(filepath.Dir(whole))
+	if filepath.Base(whole) != disk || filepath.Base(filepath.Dir(whole)) != "block" || !virtioDeviceName.MatchString(filepath.Base(bus)) {
+		return nil, nil
+	}
+	driver, err := filepath.EvalSymlinks(filepath.Join(bus, "driver"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if driver != filepath.Join(sysRoot, "bus", "virtio", "drivers", "virtio_blk") {
+		return nil, nil
+	}
+	pci, err := filepath.Rel(sysRoot, filepath.Dir(bus))
+	if err != nil {
+		return nil, err
+	}
+	if !nvfsPCIPath.MatchString(pci) {
+		return nil, nil
+	}
+	observedMajor, observedMinor, err := nvfsDevNumbers(filepath.Join(block, "dev"))
+	if err != nil {
+		return nil, err
+	}
+	if observedMajor != major || observedMinor != minor {
+		return nil, nil
+	}
+	diskMajor, diskMinor, err := nvfsDevNumbers(filepath.Join(whole, "dev"))
+	if err != nil {
+		return nil, err
+	}
+	v.Virtio = &VirtioBlock{Device: filepath.Base(bus), Disk: disk, DiskMajor: diskMajor, DiskMinor: diskMinor}
+	v.PCIPath = pci
+	v.LogicalBlockSize, err = readNVFSUint(filepath.Join(whole, "queue", "logical_block_size"))
+	if err != nil {
+		return nil, err
+	}
+	if !v.Valid() {
+		return nil, nil
+	}
+	return v, nil
 }

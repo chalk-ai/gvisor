@@ -68,7 +68,7 @@ func TestNVFSBlockQualification(t *testing.T) {
 	link("dev/block/259:9", ns)
 	link("dev/block/259:19", part)
 	for _, minor := range []uint32{9, 19} {
-		v, err := collectNVFSBlock(sys, 259, minor)
+		v, err := collectNVFSBlock(sys, 259, minor, true)
 		if err != nil || v == nil || v.Major != 259 || v.Minor != minor || v.Namespace != "nvme4n7" || v.PCIPath != pci || v.Filesystem != "ext4" {
 			t.Fatalf("qualify %d: %+v, %v", minor, v, err)
 		}
@@ -77,21 +77,50 @@ func TestNVFSBlockQualification(t *testing.T) {
 		}
 	}
 	write(ns+"/integrity/device_is_integrity_capable", "1")
-	if v, err := collectNVFSBlock(sys, 259, 19); err != nil || v != nil {
+	if v, err := collectNVFSBlock(sys, 259, 19, true); err != nil || v != nil {
 		t.Fatalf("integrity-capable namespace: %+v, %v", v, err)
 	}
 	write(ns+"/integrity/device_is_integrity_capable", "0")
 	// An alias with a matching name or an NVMe-oF device is not a PCI namespace.
 	write("devices/virtual/block/nvme4n7/dev", "259:8")
 	link("dev/block/259:8", "devices/virtual/block/nvme4n7")
+	if v, err := collectNVFSBlock(sys, 259, 19, false); v != nil || err != nil {
+		t.Errorf("unregistered NVMe accepted: %+v, %v", v, err)
+	}
 	write(ctrl+"/transport", "tcp")
 	for _, minor := range []uint32{8, 9, 19} {
-		if v, err := collectNVFSBlock(sys, 259, minor); v != nil || err != nil {
+		if v, err := collectNVFSBlock(sys, 259, minor, true); v != nil || err != nil {
 			t.Errorf("unqualified device %d: %+v, %v", minor, v, err)
 		}
 	}
-	if v, err := DiscoverNvidiaFSVolume("/nonexistent", "nvme_rdma: 1\nwekafsio: 1\n"); v != nil || err != nil {
-		t.Errorf("unregistered nvme accepted: %+v, %v", v, err)
+	bus := pci + "/virtio6"
+	disk := bus + "/block/vdc"
+	write(disk+"/dev", "253:32")
+	write(disk+"/vdc1/dev", "253:33")
+	write(disk+"/vdc1/partition", "1")
+	write(disk+"/queue/logical_block_size", "512")
+	write("bus/virtio/drivers/virtio_blk/test", "")
+	link(bus+"/driver", "bus/virtio/drivers/virtio_blk")
+	link("dev/block/253:32", disk)
+	link("dev/block/253:33", disk+"/vdc1")
+	for _, minor := range []uint32{32, 33} {
+		v, err := collectNVFSBlock(sys, 253, minor, false)
+		if err != nil || v == nil || !v.Valid() || v.Virtio == nil ||
+			v.Virtio.Disk != "vdc" || v.Virtio.Device != "virtio6" || v.Virtio.DiskMajor != 253 || v.Virtio.DiskMinor != 32 ||
+			v.Minor != minor || v.Partition != minor-32 || v.LogicalBlockSize != 512 {
+			t.Fatalf("virtio-blk 253:%d = %+v, %v", minor, v, err)
+		}
+	}
+	write(disk+"/vdc1/partition", "2")
+	if v, err := collectNVFSBlock(sys, 253, 33, true); v != nil || err != nil {
+		t.Errorf("inconsistent virtio partition accepted: %+v, %v", v, err)
+	}
+	if err := os.Remove(filepath.Join(sys, bus, "driver")); err != nil {
+		t.Fatal(err)
+	}
+	link(bus+"/driver", "bus/pci/drivers/nvme")
+	if v, err := collectNVFSBlock(sys, 253, 32, true); v != nil || err != nil {
+		t.Errorf("wrong virtio driver accepted: %+v, %v", v, err)
 	}
 }
 

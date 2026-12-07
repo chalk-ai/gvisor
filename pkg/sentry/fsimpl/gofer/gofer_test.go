@@ -586,7 +586,7 @@ func TestNvidiaFSDirectFile(t *testing.T) {
 	})
 	dev := NvidiaFSBlockDevice{
 		Major: unix.Major(original.Dev), Minor: unix.Minor(original.Dev),
-		Name: "nvme14n2p1", FSType: "ext4",
+		Name: "nvme14n2p1", FSType: "ext4", DirectIO: true,
 	}
 	// An unassigned mount of the same host directory keeps its guest identity
 	// and cannot supply a storage FD, even when the host supports direct I/O.
@@ -619,6 +619,19 @@ func TestNvidiaFSDirectFile(t *testing.T) {
 	if err := unassigned.Impl().(*regularFileFD).WithNvidiaFSFD(uc, false, 0, 4096, forbid); err != linuxerr.EOPNOTSUPP {
 		t.Fatalf("unassigned transfer: got %v, want EOPNOTSUPP", err)
 	}
+
+	// Exercise metadata-only policy even if the CI filesystem is not ext4.
+	// Supply the already-open file's own identity so that the device matches.
+	fallback := NvidiaFSBlockDevice{Major: dev.Major, Minor: dev.Minor, Name: "vdc1", FSType: "ext4"}
+	file := unassigned.Impl().(*regularFileFD)
+	file.filesystem().nvidiaFSDevice = &fallback
+	if got := file.dentry().inode.nvidiaFSBlockDevice(); got == nil {
+		t.Fatal("missing fallback file identity")
+	}
+	if err := file.WithNvidiaFSFD(uc, false, 0, 4096, forbid); err != linuxerr.EOPNOTSUPP {
+		t.Fatalf("metadata-only mount supplied a DMA file: %v", err)
+	}
+	file.filesystem().nvidiaFSDevice = nil
 
 	ctx, creds, _, vfsObj, root := mountTestGoferFS(t, lisafs.Statx{}, moptDirectfs, dir, dev)
 	// Directfs imports the test runner's host UID and GID on the mount

@@ -55,6 +55,14 @@ mountinfo. RAID, device-mapper volumes, root overlays and
 unqualified files are outside the initial transfer path. Buffer registration
 can be used independently of storage qualification.
 
+For cuFile's CPU fallback on a PCI virtio-blk disk, bind the ext4 directory
+with `--nvproxy-nvidia-fs=assigned`, `--directfs`,
+`--file-access-mounts=shared` and `--inode-numbers=passthrough`. The guest sees the mounted disk or partition's
+device number and read-only block metadata in sysfs. cuFile can then identify
+the file and use POSIX I/O. The storage proxy only accepts DMA requests for
+qualified direct mounts. A workload using forced compatibility mode and an
+unregistered GPU buffer can omit the nvidia-fs channels entirely.
+
 For NFS, mount an export on the host with NFSv4.1, `proto=rdma,sec=krb5`
 and bind the workload's directory into the root container. The host needs
 a GDS-capable `rpcrdma` registered with `nvidia-fs`. Use a single RDMA
@@ -117,6 +125,22 @@ different pattern in each direction using independent CPU direct I/O. Run
 with cuFile compatibility mode and PCI P2PDMA disabled. To establish that
 both transfers used the module, capture the sandbox ioctl trace or the host
 driver's transfer counters as well.
+
+To exercise automatic and forced CPU fallback on an ext4 virtio-blk mount,
+use the same probe with compatibility enabled in its configuration. The
+automatic case registers a GPU buffer. The forced case uses an unregistered
+buffer. Both verify the full read and write payloads.
+
+```sh
+jq '.properties.allow_compat_mode = true' cufile-strict.json > cufile-compat.json
+./cufile_probe "$PWD/cufile-compat.json" /data --allow-compat
+./cufile_probe "$PWD/cufile-compat.json" /data --force-compat
+```
+
+On a single H200 VM, both fallback modes completed the 1 MiB transfers on
+the virtio-blk scratch disk with zero nvidia-fs READ and WRITE operations.
+The strict probe rejected the same file at registration with cuFile error
+5008.
 
 ### A100 hardware validation
 

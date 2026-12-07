@@ -54,6 +54,8 @@ import (
 // rdmaSysfsDirs is the output of newRDMASysfs: subtrees for GetFilesystem
 // to graft into the overall /sys hierarchy.
 type rdmaSysfsDirs struct {
+	// busVirtio describes the virtio-blk devices backing assigned bind mounts.
+	busVirtio kernfs.Inode
 	// block and devBlock populate /sys/block and /sys/dev/block for GDS.
 	block    map[string]kernfs.Inode
 	devBlock map[string]kernfs.Inode

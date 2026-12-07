@@ -82,10 +82,18 @@ func OpenNvidiaFSChannel(spec *specs.Spec, channel uint32) (*os.File, error) {
 	return nil, fmt.Errorf("missing nvidia-fs channel %d", channel)
 }
 
-// CollectNvidiaFSSettings snapshots metadata while an assigned channel is
-// open. Only explicitly bound volumes can qualify for direct I/O.
-func CollectNvidiaFSSettings(spec *specs.Spec, conf *config.Config, mounts []GoferMountConf) (*nvconf.NvidiaFSSettings, error) {
+// CollectNvidiaFSSettings snapshots metadata for explicit bind mounts. A pinned
+// channel is required for driver discovery and direct I/O authorization.
+func CollectNvidiaFSSettings(spec *specs.Spec, conf *config.Config, mounts []GoferMountConf, hasChannel bool) (*nvconf.NvidiaFSSettings, error) {
 	cfg := &nvconf.NvidiaFSSettings{Volumes: make(map[string]nvconf.NvidiaFSVolume)}
+	if !hasChannel {
+		if conf.NVProxyNFSMount != "" {
+			return nil, fmt.Errorf("NFS/RDMA requires an assigned nvidia-fs channel")
+		}
+		// No driver callbacks are registered in this snapshot. Only virtio-blk
+		// metadata can qualify, and the guest sees no nvidia-fs proc entries.
+		return cfg, collectNvidiaFSVolumes(spec, mounts, cfg, conf)
+	}
 	version, err := os.ReadFile("/sys/module/nvidia_fs/version")
 	if err != nil {
 		return nil, err
@@ -107,7 +115,9 @@ func CollectNvidiaFSSettings(spec *specs.Spec, conf *config.Config, mounts []Gof
 	}
 	peers := make(map[string]bool)
 	for _, v := range cfg.Volumes {
-		peers[filepath.Base(v.PCIPath)] = true
+		if v.Virtio == nil {
+			peers[filepath.Base(v.PCIPath)] = true
+		}
 	}
 	var gpus map[string]bool
 	if len(peers) != 0 {
@@ -126,13 +136,13 @@ func CollectNvidiaFSSettings(spec *specs.Spec, conf *config.Config, mounts []Gof
 		return nil, err
 	}
 	for src, v := range cfg.Volumes {
-		if !routes[filepath.Base(v.PCIPath)] {
+		if v.Virtio == nil && !routes[filepath.Base(v.PCIPath)] {
 			delete(cfg.Volumes, src)
 		}
 	}
 	// bridges contains the PCI addresses of bridges with ACS redirection.
 	// Preserve this restriction for every route cuFile is allowed to see.
-	if len(cfg.Volumes) != 0 {
+	if len(routes) != 0 {
 		data, err := os.ReadFile(proc + "bridges")
 		if err != nil {
 			return nil, err

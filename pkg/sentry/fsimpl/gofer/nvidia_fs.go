@@ -26,12 +26,12 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
-// NvidiaFSBlockDevice identifies an administrator-assigned local NVMe namespace
-// or partition that the host storage driver has registered with nvidia-fs.
-// Its ext4 filesystem must use ordered journaling.
+// NvidiaFSBlockDevice describes the ext4 device backing a cuFile bind mount.
+// DirectIO is set only for a qualified PCI NVMe namespace or partition.
 type NvidiaFSBlockDevice struct {
 	Major, Minor uint32
 	Name, FSType string
+	DirectIO     bool
 }
 
 // NvidiaFSNFSMount identifies the exact directory that the runtime authorized
@@ -105,6 +105,8 @@ func (d *dentry) openNvidiaFSNFS(ctx context.Context, mnt *vfs.Mount, opts *vfs.
 
 var nvidiaFSBlockName = regexp.MustCompile(`^nvme[0-9]+n[1-9][0-9]*(p[1-9][0-9]*)?$`)
 
+var virtioBlockName = regexp.MustCompile(`^vd[a-z]+([1-9][0-9]*)?$`)
+
 // selectNvidiaFSBlockDevice checks the donated root FD before exposing any
 // backing storage identity. Other filesystems reached beneath this root
 // retain their virtual device identities.
@@ -116,7 +118,14 @@ func (fs *filesystem) selectNvidiaFSBlockDevice(devices []NvidiaFSBlockDevice) *
 	root := fs.root.inode
 	for _, dev := range devices {
 		if dev.Major == 0 || dev.Major != root.inoKey.devMajor || dev.Minor != root.inoKey.devMinor ||
-			dev.FSType != "ext4" || !nvidiaFSBlockName.MatchString(dev.Name) {
+			dev.FSType != "ext4" {
+			continue
+		}
+		name := virtioBlockName
+		if dev.DirectIO {
+			name = nvidiaFSBlockName
+		}
+		if !name.MatchString(dev.Name) {
 			continue
 		}
 		var st unix.Statfs_t
@@ -139,7 +148,11 @@ func (i *inode) nvidiaFSBlockDevice() *NvidiaFSBlockDevice {
 // ProcMountIdentity implements vfs.ProcMountIdentityProvider.
 func (fs *filesystem) ProcMountIdentity(vd vfs.VirtualDentry) (fsType, source, options string) {
 	if dev := vd.Dentry().Impl().(*dentry).inode.nvidiaFSBlockDevice(); dev != nil {
-		return dev.FSType, "/dev/" + dev.Name, "data=ordered"
+		options := ""
+		if dev.DirectIO {
+			options = "data=ordered"
+		}
+		return dev.FSType, "/dev/" + dev.Name, options
 	}
 	return Name, "none", fs.MountOptions()
 }
@@ -164,7 +177,7 @@ func (fd *regularFileFD) WithNvidiaFSFD(ctx context.Context, write bool, offset,
 	d := fd.dentry()
 	i := d.inode
 	dev := i.nvidiaFSBlockDevice()
-	if dev == nil {
+	if dev == nil || !dev.DirectIO {
 		return linuxerr.EOPNOTSUPP
 	}
 	flags := fd.vfsfd.StatusFlags()

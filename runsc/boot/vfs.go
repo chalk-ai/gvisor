@@ -1317,7 +1317,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 			}
 			if v, ok := nvidiaFS.Volumes[m.mount.Source]; ok {
 				goferOpts.NvidiaFSDevices = []gofer.NvidiaFSBlockDevice{{
-					Major: v.Major, Minor: v.Minor, Name: v.Name, FSType: v.Filesystem,
+					Major: v.Major, Minor: v.Minor, Name: v.Name, FSType: v.Filesystem, DirectIO: v.Virtio == nil,
 				}}
 			}
 		}

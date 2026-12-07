@@ -477,7 +477,14 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			}
 			b.nvidiaFSChannelFD = int(channel.Fd())
 			argOverride["nvidia-fs-channel-fd"] = strconv.Itoa(b.nvidiaFSChannelFD)
-			settings, err := specutils.CollectNvidiaFSSettings(spec, conf, b.goferMountConfs.GetArray())
+		} else if b.nvidiaFSChannelFD >= 0 {
+			defer unix.Close(b.nvidiaFSChannelFD)
+		}
+		// CPU fallback uses block metadata even when the administrator has
+		// assigned no nvidia-fs channel to the sandbox.
+		fallbackMetadata := conf.NVProxyNvidiaFS == config.NvidiaFSAssigned && conf.DirectFS && specutils.IsRootContainer(spec)
+		if b.nvidiaFSSettingsFD < 0 && (len(fsMinors) != 0 || fallbackMetadata) {
+			settings, err := specutils.CollectNvidiaFSSettings(spec, conf, b.goferMountConfs.GetArray(), len(fsMinors) != 0)
 			if err != nil {
 				util.Fatalf("discovering nvidia-fs: %v", err)
 			}
@@ -491,8 +498,6 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			b.nvidiaFSSettingsFD = int(f.Fd())
 			argOverride["nvidia-fs-settings-fd"] = strconv.Itoa(b.nvidiaFSSettingsFD)
 			nvidiaFSFile = f
-		} else if b.nvidiaFSChannelFD >= 0 {
-			defer unix.Close(b.nvidiaFSChannelFD)
 		}
 		if b.procDriverNvidiaParams == "" {
 			driverCaps, driverCapsErr := specutils.NVProxyDriverCapsAllowed(conf)
